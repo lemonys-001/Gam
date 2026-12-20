@@ -32,10 +32,12 @@ else()
     target_compile_options(arifs_sim PRIVATE -Wall -Wextra -Wno-unused-parameter)
 endif()
 
-enable_testing()
-add_executable(ariFS-simtest tools/sim_test.cpp)
-target_link_libraries(ariFS-simtest PRIVATE arifs_sim)
-add_test(NAME sim COMMAND ariFS-simtest)
+if(NOT ANDROID)
+    enable_testing()
+    add_executable(ariFS-simtest tools/sim_test.cpp)
+    target_link_libraries(ariFS-simtest PRIVATE arifs_sim)
+    add_test(NAME sim COMMAND ariFS-simtest)
+endif()
 
 # ---------------------------------------------------------------------------
 # Full native application (SDL3 windowing/input + OpenGL ES 3)                #
@@ -54,6 +56,9 @@ if(ARIFS_BUILD_APP)
         src/app/main.cpp
         src/render/renderer.cpp
         src/render/gl_loader.cpp
+        src/render/environment.cpp
+        src/render/aircraft_model.cpp
+        src/render/text.cpp
         src/ui/ui.cpp
         src/audio/audio.cpp
         src/input/input.cpp
@@ -65,12 +70,12 @@ if(ARIFS_BUILD_APP)
         set_target_properties(main PROPERTIES OUTPUT_NAME main)
         target_link_libraries(main PRIVATE arifs_sim SDL3::SDL3 GLESv3)
         target_compile_definitions(main PRIVATE ARIFS_GLES=1)
-        target_include_directories(main PRIVATE src third_party)
+        target_include_directories(main PRIVATE src third_party third_party/khronos)
         install(TARGETS main DESTINATION lib)
     else()
         add_executable(ariFS WIN32 ${ARIFS_APP_SOURCES})
         target_link_libraries(ariFS PRIVATE arifs_sim SDL3::SDL3)
-        target_include_directories(ariFS PRIVATE src third_party)
+        target_include_directories(ariFS PRIVATE src third_party third_party/khronos)
         if(WIN32)
             target_link_libraries(ariFS PRIVATE opengl32)
         elseif(APPLE)

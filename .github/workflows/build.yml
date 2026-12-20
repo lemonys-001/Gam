@@ -1,0 +1,130 @@
+name: Build ariFS installers
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    name: Windows (.exe installer)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup -y --no-progress
+      - name: Configure, build, test, package
+        shell: pwsh
+        run: ./packaging/windows/build-installer.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ariFS-Setup.exe
+          path: dist/ariFS-Setup.exe
+          if-no-files-found: error
+
+  macos:
+    name: macOS (.dmg)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure, build, test, package
+        run: bash packaging/macos/build-dmg.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ariFS.dmg
+          path: dist/ariFS.dmg
+          if-no-files-found: error
+
+  linux:
+    name: Linux (tarball)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libx11-dev libgl1-mesa-dev libasound2-dev libpulse-dev ninja-build
+      - name: Configure and build
+        run: |
+          cmake -S . -B build/linux -DCMAKE_BUILD_TYPE=Release -G Ninja
+          cmake --build build/linux -j"$(nproc)"
+          ./build/linux/ariFS-simtest
+      - name: Package
+        run: |
+          mkdir -p dist/ariFS-linux
+          cp build/linux/ariFS build/linux/libSDL3.so* dist/ariFS-linux/ 2>/dev/null || cp build/linux/ariFS dist/ariFS-linux/
+          tar -czf dist/ariFS-linux.tar.gz -C dist ariFS-linux
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ariFS-linux.tar.gz
+          path: dist/ariFS-linux.tar.gz
+          if-no-files-found: error
+
+  android:
+    name: Android (.apk, ARM64)
+    runs-on: ubuntu-latest
+    env:
+      ARIFS_KEYSTORE: ${{ secrets.ARIFS_KEYSTORE }}
+      ARIFS_KEYSTORE_PASSWORD: ${{ secrets.ARIFS_KEYSTORE_PASSWORD }}
+      ARIFS_KEY_ALIAS: ${{ secrets.ARIFS_KEY_ALIAS }}
+      ARIFS_KEY_PASSWORD: ${{ secrets.ARIFS_KEY_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+      - name: Install SDK components
+        run: |
+          sdkmanager "platforms;android-34" "build-tools;34.0.0" "ndk;26.1.10909125" "cmake;3.22.1"
+      - name: Decode release keystore (optional)
+        if: env.ARIFS_KEYSTORE != ''
+        shell: bash
+        run: |
+          echo "$ARIFS_KEYSTORE" | base64 -d > "$RUNNER_TEMP/release.keystore"
+          echo "ARIFS_KEYSTORE=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
+      - name: Build APK
+        working-directory: packaging/android
+        run: |
+          if [ -n "${{ secrets.ARIFS_KEYSTORE }}" ]; then
+            ./gradlew assembleRelease
+          else
+            ./gradlew assembleDebug
+          fi
+      - name: Collect APK
+        run: |
+          mkdir -p dist
+          if [ -n "${{ secrets.ARIFS_KEYSTORE }}" ]; then
+            cp packaging/android/app/build/outputs/apk/release/app-release.apk dist/ariFS.apk
+          else
+            cp packaging/android/app/build/outputs/apk/debug/app-debug.apk dist/ariFS.apk
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ariFS.apk
+          path: dist/ariFS.apk
+          if-no-files-found: error
+
+  release:
+    name: GitHub Release (tags)
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, macos, linux, android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

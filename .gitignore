@@ -3,3 +3,9 @@ dist/
 out/
 *.user
 CMakeUserPresets.json
+
+build-app/
+packaging/android/.gradle/
+packaging/android/app/build/
+packaging/android/local.properties
+*.keystore

@@ -30,7 +30,6 @@ public:
     double lastTouchdownSinkMs = 0;
     double lastTouchdownTime = -1e9;
     double strutLoadRatioMax = 0;         // peak spring force / static-design force
-    double dbgGearFn[3] = {0,0,0}; double dbgGearFf[3] = {0,0,0}; double dbgGearFl[3] = {0,0,0}; double dbgDragN=0, dbgThrustN=0; Vec3 dbgAccel{0,0,0}; double dbgAeroFx=0, dbgGearFx=0, dbgFuN=0;
 
     void reset(const FlightState& s, double fuel);
     void setFuel(double fuelKg);

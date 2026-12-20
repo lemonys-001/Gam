@@ -88,7 +88,6 @@ void FlightModel::substep(double h, const SurfaceCmd& surf, const std::array<dou
     double cy = -0.32 * beta - 0.05 * surf.rudder;
 
     Vec3 aeroForceBody{-cd * qdyn * S, cy * qdyn * S, -cl * qdyn * S};
-    dbgDragN = cd * qdyn * S; dbgThrustN = thrustN[0]+thrustN[1];
     Vec3 momentBody{0, 0, 0};
     {
         double phat = V > 1 ? state.omega.x * B / (2 * V) : 0;
@@ -178,7 +177,6 @@ void FlightModel::substep(double h, const SurfaceCmd& surf, const std::array<dou
         double fhMax = fn * 0.95;
         if (fhLen > fhMax && fhLen > 1e-6) Fh = Fh * (fhMax / fhLen);
         F += Fh;
-        dbgGearFn[gi]=fn; dbgGearFf[gi]=ff; dbgGearFl[gi]=fl;
         forceWorldExtra += F;
         momentBody += rBody.cross(q.rotateInv(F));
         wheelAngle[gi] += vf / g.wheelRadius * h;
@@ -224,7 +222,6 @@ void FlightModel::substep(double h, const SurfaceCmd& surf, const std::array<dou
         nz = -nonGravBody.z / (m * kG);
     }
     Vec3 accel = forceWorld / m + Vec3{0, -kG, 0};
-    dbgAccel = accel; dbgAeroFx = aeroForceBody.x + thrustBody.x; dbgGearFx = forceWorldExtra.x;
     state.vel += accel * h;
     state.pos += state.vel * h;
 
