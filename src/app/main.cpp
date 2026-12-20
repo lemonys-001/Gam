@@ -284,13 +284,13 @@ static int arifsMain(int /*argc*/, char** /*argv*/) {
             if (input.pressed(UiAction::Battery2)) sys.setBattery(1, !sys.bat2);
             if (input.pressed(UiAction::ExtPower)) sys.setExternalPower(!sys.extPower);
             if (input.pressed(UiAction::APU)) {
-                if (sys.apuRunning) sys.stopAPU(); else sys.startAPU();
+                if (sys.apuRunning) sys.stopAPU(); else { sys.startAPU(); audio.starter(); }
             }
             if (input.pressed(UiAction::Engine1Start)) {
-                if (sys.engines[0].running()) sys.stopEngine(0); else sys.startEngine(0);
+                if (sys.engines[0].running()) sys.stopEngine(0); else { sys.startEngine(0); audio.starter(); }
             }
             if (input.pressed(UiAction::Engine2Start)) {
-                if (sys.engines[1].running()) sys.stopEngine(1); else sys.startEngine(1);
+                if (sys.engines[1].running()) sys.stopEngine(1); else { sys.startEngine(1); audio.starter(); }
             }
             if (input.pressed(UiAction::TimeNext)) aircraft.weather.timeOfDay = std::fmod(aircraft.weather.timeOfDay + 1.0 + 24.0, 24.0);
             if (input.pressed(UiAction::TimePrev)) aircraft.weather.timeOfDay = std::fmod(aircraft.weather.timeOfDay - 1.0 + 24.0, 24.0);
@@ -342,15 +342,15 @@ static int arifsMain(int /*argc*/, char** /*argv*/) {
                     case CockpitHotspotId::Bat2: sys.setBattery(1, !sys.bat2); break;
                     case CockpitHotspotId::ExtPwr: sys.setExternalPower(!sys.extPower); break;
                     case CockpitHotspotId::Apu:
-                        if (sys.apuRunning) sys.stopAPU(); else sys.startAPU();
+                        if (sys.apuRunning) sys.stopAPU(); else { sys.startAPU(); audio.starter(); }
                         break;
                     case CockpitHotspotId::Eng1:
                         if (sys.engines[0].running() || sys.engines[0].mode == EngineState::Mode::Starting) sys.stopEngine(0);
-                        else sys.startEngine(0);
+                        else { sys.startEngine(0); audio.starter(); }
                         break;
                     case CockpitHotspotId::Eng2:
                         if (sys.engines[1].running() || sys.engines[1].mode == EngineState::Mode::Starting) sys.stopEngine(1);
-                        else sys.startEngine(1);
+                        else { sys.startEngine(1); audio.starter(); }
                         break;
                     case CockpitHotspotId::LandLights: landingLights = !landingLights; break;
                     case CockpitHotspotId::GearLever: cmd.gearDownCmd = !cmd.gearDownCmd; break;
