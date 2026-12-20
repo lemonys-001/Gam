@@ -6,6 +6,12 @@
 
 #ifdef ARIFS_GLES
 #include <GLES3/gl3.h>
+// OpenGL ES 3.0 exposes glDrawBuffers() but not the singular glDrawBuffer()
+// that desktop GL (and the renderer) uses; provide it as a thin wrapper.
+inline void glDrawBuffer(GLenum mode) {
+    const GLenum modes[1] = {mode};
+    glDrawBuffers(1, modes);
+}
 #else
 #include <khronos/glcorearb.h>
 #include <SDL3/SDL.h>
