@@ -96,6 +96,7 @@ public:
     bool masterWarning = false;
     bool stallWarning = false;
     bool gpwsPullUp = false;
+    int ecamLowerPage = 0;  // 0=FUEL 1=ELEC 2=HYD 3=GEAR (auto-shown in transit)
     std::vector<std::string> ecam;    // current ECAM messages/warnings
     std::vector<std::string> hints;   // contextual next-step hints (HUD checklist)
 

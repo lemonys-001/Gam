@@ -46,6 +46,22 @@ struct CameraFrame {
     double fovRad = 1.05;
 };
 
+// Interactive cockpit controls (raycast targets in aircraft-local space).
+// Tap-type hotspots toggle/activate; drag-type adjust continuously
+// (throttle levers, FCU knobs). Built by the aircraft model alongside the
+// visible knob/lever meshes so hit areas always match the visuals.
+enum class CockpitHotspotId {
+    None, Bat1, Bat2, ExtPwr, Apu, Eng1, Eng2, LandLights,
+    GearLever, FlapLever, SpeedbrakeLever, Throttle,
+    FcuSpd, FcuHdg, FcuAlt, EcamlPage, Mcdu, Count
+};
+struct CockpitHotspot {
+    CockpitHotspotId id = CockpitHotspotId::None;
+    Vec3 center{0, 0, 0};   // aircraft-local metres
+    float radius = 0.15f;
+    bool drag = false;
+};
+
 struct SceneView {
     const Aircraft* aircraft = nullptr;
     const World* world = nullptr;
@@ -153,6 +169,7 @@ public:
     void setRenderScaleAbs(double s) { dynScaleAbs_ = s; }
     double renderScaleAbs() const { return dynScaleAbs_ > 0 ? dynScaleAbs_ : kGraphicsPresets[presetIdx_].renderScale; }
     int presetIndex() const { return presetIdx_; }
+    const std::vector<CockpitHotspot>& cockpitHotspots() const { return hotspots_; }
     const GraphicsPreset& presetInfo() const { return kGraphicsPresets[presetIdx_]; }
     void render(const SceneView& view);
     int windowWidth() const { return winW_; }
@@ -242,14 +259,21 @@ private:
         Mesh screenPFD[2], screenND[2], screenECAMU, screenECAML;
         Mesh overheadPanel, pedestal;
         Mesh sidestickL, sidestickR, throttleLeverL, throttleLeverR;
+        // Interactive controls: overhead toggles, pedestal levers, FCU knobs, MCDU
+        Mesh knobBat1, knobBat2, knobExt, knobApu, knobEng1, knobEng2, knobLand;
+        Mesh leverGear, leverFlap, leverSpdBrk;
+        Mesh fcuKnobS, fcuKnobH, fcuKnobA;
+        Mesh mcduBody, mcduScreen;
         Mesh windshieldGlass;
         Mesh seatL, seatR;
-        Canvas pfdTex, ndTex, ecamUTex, ecamLTex, overheadTex;
+        Canvas pfdTex, ndTex, ecamUTex, ecamLTex, overheadTex, mcduTex;
         double fanAngleL = 0, fanAngleR = 0;
         double wheelSpinN = 0, wheelSpinML = 0, wheelSpinMR = 0;
         double lastDisplayUpdate = -1;
+        double lastMcduUpdate = -1;
     };
     AircraftParts acParts_;
+    std::vector<CockpitHotspot> hotspots_;
     std::vector<DrawItem> drawList_, transparentList_, shadowList_;
 
     // Builders (renderer.cpp)
