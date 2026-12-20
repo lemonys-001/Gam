@@ -377,10 +377,11 @@ static int arifsMain(int /*argc*/, char** /*argv*/) {
                     if (!f0) f0 = &f;
                     else if (!f1) f1 = &f;
                 }
+                // NB: Input fingers are normalized 0..1; mouse is in pixels.
                 if (touchCount >= 2 && f0 && f1)
-                    pinchD = std::hypot((double)f0->x - f1->x, (double)f0->y - f1->y);
+                    pinchD = std::hypot(((double)f0->x - f1->x) * winW, ((double)f0->y - f1->y) * winH);
                 if (input.mouseDown) { px = input.mouseX; py = input.mouseY; pDown = true; }
-                else if (f0) { px = f0->x; py = f0->y; pDown = true; }
+                else if (f0) { px = f0->x * winW; py = f0->y * winH; pDown = true; }
             }
             bool downEdge = pDown && !ptrDown;
             bool upEdge = !pDown && ptrDown;
@@ -710,6 +711,21 @@ static int arifsMain(int /*argc*/, char** /*argv*/) {
             audio.beepInfo();
         }
         if (act.resume) { paused = false; ui.setScreen(UiScreen::Flight); }
+        if (act.openMcdu) { ui.setScreen(UiScreen::Mcdu); audio.click(); }
+        if (act.closeMcdu) { ui.setScreen(UiScreen::Flight); audio.click(); }
+        if (act.mcduPage >= 0) {
+            sys.fms.page = (A320Systems::FmsState::Page)act.mcduPage;
+            sys.fms.scratchError = false;
+            audio.click();
+        }
+        if (!act.mcduInput.empty()) {
+            for (char ch : act.mcduInput)
+                if (sys.fms.scratch.size() < 20) sys.fms.scratch.push_back(ch);
+            sys.fms.scratchError = false;
+        }
+        if (act.mcduExec) { sys.fmsExec(world); audio.click(); }
+        if (act.mcduDel) { if (!sys.fms.scratch.empty()) sys.fms.scratch.pop_back(); sys.fms.scratchError = false; }
+        if (act.mcduClr) { sys.fms.scratch.clear(); sys.fms.scratchError = false; }
         if (act.saveFlight) {
             if (saveFlightFile(savePath, aircraft, "Manual Save")) audio.beepInfo();
         }
