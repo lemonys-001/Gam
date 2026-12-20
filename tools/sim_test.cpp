@@ -1,0 +1,294 @@
+// ariFS headless simulation test harness.
+// Runs scripted flight scenarios against the real flight model + A320 systems and
+// checks physical outcomes (rotation, liftoff, AP hold, touchdown quality, damage...).
+// Exit code 0 = all pass. Used locally and in CI (ctest / container smoke test).
+#include "../src/sim/aircraft.hpp"
+#include "../src/sim/savegame.hpp"
+#include <cmath>
+#include <cstdio>
+#include <string>
+
+using namespace arifs;
+
+static int g_fail = 0;
+static void check(const char* scen, bool ok, const std::string& detail) {
+    std::printf("[%s] %-28s %s\n", ok ? "PASS" : "FAIL", scen, detail.c_str());
+    if (!ok) g_fail++;
+}
+template <typename... Args>
+static std::string fmt(const char* f, Args... args) { char b[512]; std::snprintf(b, sizeof b, f, args...); return b; }
+
+static const double DT = 1.0 / 60.0;
+static void run(Aircraft& ac, const ControlInput& in, double seconds) {
+    int n = (int)(seconds / DT);
+    for (int i = 0; i < n; i++) ac.step(DT, in);
+}
+
+int main() {
+    std::printf("ariFS simulation test harness (1/240 s physics substeps)\n");
+    World world;
+    const AirportDef& ap = world.defaultAirport();
+
+    // ---------- World sanity ----------
+    {
+        double thr = world.terrainHeight(ap.threshold1().x, ap.threshold1().z);
+        double mid = world.terrainHeight(ap.center.x, ap.center.z);
+        check("world/runway-flat", std::abs(thr - ap.elevationM) < 0.05 && std::abs(mid - ap.elevationM) < 0.05,
+              fmt("thr=%.2f mid=%.2f elev=%.1f", thr, ap.elevationM, mid));
+        double mtn = 0;
+        for (double x = -20000; x <= 20000; x += 2000)
+            mtn = std::max(mtn, world.rawHeight(x, -18000));
+        check("world/mountains", mtn > 250, fmt("maxNorth=%.0f m", mtn));
+    }
+
+    // ---------- Cold & dark engine start ----------
+    {
+        Aircraft ac(world);
+        ac.weather = weatherPreset("Clear");
+        ac.spawnColdDark(ap);
+        check("cold/stationary", ac.model().tm.onGround && ac.systems().engines[0].n1 < 1,
+              fmt("n1=%.1f", ac.systems().engines[0].n1));
+        ac.systems().setBattery(1, true);
+        ac.systems().setBattery(2, true);
+        ac.systems().setExternalPower(true);
+        ac.systems().startEngine(0);
+        ControlInput in; in.parkingBrake = true;
+        run(ac, in, 25);
+        A320Systems& s = ac.systems();
+        check("cold/engine1-start", s.engines[0].mode == EngineState::Mode::Running &&
+                                        s.engines[0].n1 > 20 && s.engines[0].n1 < 30,
+              fmt("mode=%d n1=%.1f egt=%.0f thr=%.0fN", (int)s.engines[0].mode, s.engines[0].n1, s.engines[0].egt, s.engines[0].thrustN));
+        s.startEngine(1);
+        run(ac, in, 25);
+        check("cold/engine2-start", s.engines[1].mode == EngineState::Mode::Running && s.engines[1].n1 > 20,
+              fmt("n1=%.1f", s.engines[1].n1));
+        check("cold/no-move-parked", ac.model().tm.groundSpeedMs < 0.2,
+              fmt("gs=%.2f m/s", ac.model().tm.groundSpeedMs));
+    }
+
+    // ---------- Takeoff, climb, autopilot hold ----------
+    {
+        Aircraft ac(world);
+        ac.spawnTakeoff(ap, /*flap*/ 1, 14000);
+        ControlInput in;
+        in.flapLever = 1; in.gearDownCmd = true; in.parkingBrake = false; in.throttle = 1.0;
+        bool liftoff = false, rotated = false;
+        double liftoffAlong = -1, maxPitch = 0;
+        auto frame = world.runwayFrame(ac.model().state.pos);
+        for (int i = 0; i < 60 * 90 && !liftoff; i++) {
+            in.pitch = 0;
+            if (ac.model().tm.iasMs > 66) { in.pitch = 0.85; rotated = true; }
+            if (rotated && ac.model().tm.pitchDeg > 9) in.pitch = 0.45;
+            ac.step(DT, in);
+            maxPitch = std::max(maxPitch, ac.model().tm.pitchDeg);
+            frame = world.runwayFrame(ac.model().state.pos);
+            if (!ac.model().tm.onGround && ac.model().tm.aglM > 4.5) { liftoff = true; liftoffAlong = frame.along; }
+        }
+        check("takeoff/rotation", rotated && maxPitch > 6, fmt("maxPitch=%.1f deg", maxPitch, 0));
+        check("takeoff/liftoff", liftoff && liftoffAlong > 0 && liftoffAlong < ap.runwayLengthM,
+              fmt("liftoff along=%.0f m (rwy %.0f) spd=%.0f kt", liftoffAlong, ap.runwayLengthM, ac.model().tm.iasMs * kMsToKt));
+        // Gear up + flaps up after positive climb (hold ~8 deg pitch with a PD loop).
+        in.gearDownCmd = false;
+        for (int i = 0; i < 60 * 12; i++) {
+            in.pitch = clampd((8.0 - ac.model().tm.pitchDeg) * 0.09 - ac.model().tm.pitchRateDegS * 0.010, -0.5, 1.0);
+            ac.step(DT, in);
+        }
+        in.flapLever = 0;
+        // Pitch PD to 10 deg until 900 ft AGL.
+        for (int i = 0; i < 60 * 120; i++) {
+            in.pitch = clampd((10.0 - ac.model().tm.pitchDeg) * 0.10 - ac.model().tm.pitchRateDegS * 0.012, -0.6, 1.0);
+            in.throttle = 0.92;
+            ac.step(DT, in);
+            if (ac.model().tm.aglM > 280) break;
+        }
+        // Engage AP + ATH: hold 5000 ft, hdg 90 (already), 250 kt.
+        A320Systems& s = ac.systems();
+        s.setApMaster(true);
+        s.ap.hdgSelDeg = 90; s.ap.altSelFt = 5000; s.ap.altHold = true; s.ap.hdgMode = true;
+        s.athActive = true; s.ap.spdSelKt = 250;
+        double altMin = 1e9, altMax = -1e9, hdgErrMax = 0;
+        bool captured = false;
+        for (int i = 0; i < 60 * 300; i++) {
+            ControlInput ain = in;
+            ain.throttle = 0.4;
+            ac.step(DT, ain);
+            double altFt = ac.model().state.pos.y / kFtToM;
+            if (ac.simTime > 0) {
+                altMin = std::min(altMin, altFt); altMax = std::max(altMax, altFt);
+                hdgErrMax = std::max(hdgErrMax, std::abs(wrapDeg180(ac.model().tm.headingDeg - 90)));
+            }
+            if (std::abs(altFt - 5000) < 60 && ac.model().tm.vspeedMs < 2.5 && ac.model().tm.vspeedMs > -2.5) captured = true;
+            if (captured && altFt > 4400 && altFt < 5600) break;
+        }
+        check("ap/alt-hold", captured, fmt("alt=%.0f ft vs=%.1f m/s hdgErrMax=%.1f (min %.0f max %.0f)",
+                                            ac.model().state.pos.y / kFtToM, ac.model().tm.vspeedMs, hdgErrMax, altMin, altMax));
+        // move-assign replaced world ref? Aircraft holds const World&; assignment copies ref binding issue avoided by construction below in scenario reuse guard.
+    }
+
+    // ---------- Autopilot approach & landing ----------
+    {
+        Aircraft ac(world);
+        ac.weather = weatherPreset("Clear");
+        ac.spawnAirborne(ap, /*alt AGL*/ 300, /*speed*/ 74, /*hdg*/ 90, 12000, /*distBeforeThr*/ 4600);
+        ac.systems().flapLever = 2;
+        ac.systems().flapAngleDeg = 15; ac.systems().slatAngleDeg = 18;
+        ac.systems().setApMaster(true);
+        ac.systems().athActive = true;
+        ac.systems().ap.spdSelKt = 138;
+        ac.systems().setAppMode(true);
+        ControlInput in; in.flapLever = 2; in.gearDownCmd = true;
+        bool touched = false, onRunway = false;
+        double sink = 0, touchAlong = -1, touchCross = 1e9;
+        bool wasAir = false;
+        for (int i = 0; i < 60 * 300 && !touched; i++) {
+            ac.step(DT, in);
+            if (!ac.model().tm.onGround) wasAir = true;
+            if (wasAir && ac.model().tm.onGround) {
+                touched = true;
+                sink = ac.model().lastTouchdownSinkMs;
+                auto f = world.runwayFrame(ac.model().state.pos);
+                onRunway = f.overRunway; touchAlong = f.along; touchCross = f.cross;
+            }
+        }
+        check("app/touchdown", touched && onRunway,
+              fmt("sink=%.2f m/s along=%.0f cross=%.1f", sink, touchAlong, touchCross));
+        check("app/gentle", touched && sink < 2.6 && ac.systems().gearDamage < 0.05,
+              fmt("sink=%.2f gearDmg=%.2f airframeDmg=%.2f", sink, ac.systems().gearDamage, ac.systems().airframeDamage));
+        // Rollout & stop.
+        ac.systems().athActive = false;
+        in.throttle = 0; in.brake = 0.55; in.pitch = -0.35; in.flapLever = 2;
+        double stopAlong = -1;
+        for (int i = 0; i < 60 * 90; i++) {
+            ac.step(DT, in);
+            if (ac.model().tm.groundSpeedMs < 0.5 && ac.model().tm.onGround) {
+                stopAlong = world.runwayFrame(ac.model().state.pos).along;
+                break;
+            }
+        }
+        check("app/stop-on-runway", stopAlong > touchAlong && stopAlong < ap.runwayLengthM + 400,
+              fmt("stop along=%.0f (touch %.0f)", stopAlong, touchAlong));
+    }
+
+    // ---------- Stall & recovery ----------
+    {
+        Aircraft ac(world);
+        ac.spawnAirborne(ap, 3000, 85, 90, 12000, 0);
+        ac.systems().flapLever = 0; ac.systems().gearPos = 0; ac.systems().gearLeverDown = false;
+        ControlInput in; in.throttle = 0.0; in.gearDownCmd = false; in.flapLever = 0;
+        bool stalled = false;
+        double maxAlpha = 0;
+        for (int i = 0; i < 60 * 25; i++) {
+            in.pitch = 1.0;
+            ac.step(DT, in);
+            maxAlpha = std::max(maxAlpha, ac.model().tm.alphaDeg);
+            if (ac.systems().stallWarning) stalled = true;
+            if (stalled && ac.model().tm.alphaDeg > 16) break;
+        }
+        check("stall/stall-warning", stalled && maxAlpha > 14,
+              fmt("maxAlpha=%.1f deg stallWarn=%d", maxAlpha, (int)stalled));
+        for (int i = 0; i < 60 * 8; i++) { in.pitch = -0.85; ac.step(DT, in); }
+        check("stall/recovery", ac.model().tm.alphaDeg < 11 && !ac.model().tm.crashed &&
+                 ac.model().state.pos.y > ap.elevationM + 1500,
+              fmt("alpha=%.1f alt=%.0f m vs=%.1f", ac.model().tm.alphaDeg, ac.model().state.pos.y, ac.model().tm.vspeedMs));
+    }
+
+    // ---------- Engine failure in flight ----------
+    {
+        Aircraft ac(world);
+        ac.spawnAirborne(ap, 3000, 135, 90, 12000, 0);
+        ac.systems().setApMaster(true);
+        ac.systems().ap.hdgSelDeg = 90; ac.systems().ap.altSelFt = 3000 / kFtToM + 60; ac.systems().ap.altHold = true;
+        ac.systems().athActive = true; ac.systems().ap.spdSelKt = 262;
+        ControlInput in; in.throttle = 0.75; in.gearDownCmd = false;
+        ac.systems().gearPos = 0;
+        run(ac, in, 10);
+        ac.systems().injectFailure(FailKind::Eng1Fail);
+        double minAlt = 1e18, maxHdgErr = 0;
+        for (int i = 0; i < 60 * 60; i++) {
+            ac.step(DT, in);
+            minAlt = std::min(minAlt, ac.model().state.pos.y);
+            maxHdgErr = std::max(maxHdgErr, std::abs(wrapDeg180(ac.model().tm.headingDeg - 90)));
+        }
+        check("fail/engine-out-flyable", minAlt > ap.elevationM + 2200 && !ac.model().tm.crashed,
+              fmt("minAlt=%.0f m maxHdgErr=%.1f deg beta=%.1f", minAlt, maxHdgErr, ac.model().tm.betaDeg));
+    }
+
+    // ---------- Hard landing damage ----------
+    {
+        Aircraft ac(world);
+        ac.spawnAirborne(ap, 70, 76, 90, 12000, 1400);
+        ac.systems().flapLever = 2; ac.systems().flapAngleDeg = 15; ac.systems().slatAngleDeg = 18;
+        ac.model().state.vel.y = -11.0;  // ~2150 fpm at touchdown if uncorrected
+        ControlInput in; in.throttle = 0; in.flapLever = 2; in.pitch = -0.25;
+        for (int i = 0; i < 60 * 20 && !ac.model().tm.onGround; i++) ac.step(DT, in);
+        check("damage/hard-landing", ac.systems().gearDamage > 0.3 || ac.systems().airframeDamage > 0.2,
+              fmt("sink=%.1f gearDmg=%.2f airDmg=%.2f", ac.model().lastTouchdownSinkMs,
+                   ac.systems().gearDamage, ac.systems().airframeDamage));
+    }
+
+    // ---------- Ground steering ----------
+    {
+        Aircraft ac(world);
+        ac.spawnTakeoff(ap, 0, 10000);
+        ControlInput in; in.throttle = 0.27; in.parkingBrake = false; in.yaw = 0.7; in.flapLever = 0;
+        double hdg0 = ac.model().tm.headingDeg;
+        bool moved = false;
+        for (int i = 0; i < 60 * 14; i++) {
+            ac.step(DT, in);
+            if (ac.model().tm.groundSpeedMs > 1.2) moved = true;
+        }
+        double dh = wrapDeg180(ac.model().tm.headingDeg - hdg0);
+        check("ground/nose-steer", moved && std::abs(dh) > 6,
+              fmt("dh=%.1f deg gs=%.1f m/s spd=%.0f kt", dh, ac.model().tm.groundSpeedMs, ac.model().tm.iasMs * kMsToKt));
+    }
+
+    // ---------- Save / load round-trip ----------
+    {
+        Aircraft ac(world);
+        ac.spawnAirborne(ap, 2500, 150, 135, 11000, 0);
+        ControlInput in; in.throttle = 0.6; in.gearDownCmd = false;
+        ac.systems().gearPos = 0;
+        run(ac, in, 15);
+        Vec3 p0 = ac.model().state.pos, v0 = ac.model().state.vel;
+        Quat q0 = ac.model().state.quat;
+        double n10 = ac.systems().engines[0].n1, fuel0 = ac.model().fuelKg;
+        std::string path = ".arifs-test-save.txt";
+        bool saved = saveFlightFile(path, ac, "test-flight");
+        Aircraft ac2(world);
+        bool loaded = loadFlightFile(path, ac2);
+        double dp = (ac2.model().state.pos - p0).length();
+        double dq = std::abs(ac2.model().state.quat.w * q0.w + ac2.model().state.quat.x * q0.x +
+                             ac2.model().state.quat.y * q0.y + ac2.model().state.quat.z * q0.z);
+        std::remove(path.c_str());
+        check("save/roundtrip", saved && loaded && dp < 1e-3 && dq > 0.9999 &&
+                  std::abs(ac2.systems().engines[0].n1 - n10) < 0.01 &&
+                  std::abs(ac2.model().fuelKg - fuel0) < 0.01,
+              fmt("dp=%.4f dq=%.5f n1=%.2f->%.2f fuel=%.1f->%.1f", dp, dq, n10, ac2.systems().engines[0].n1, fuel0, ac2.model().fuelKg));
+        // Settings round-trip.
+        Settings s; s.graphicsPreset = 4; s.volume = 0.33; s.lastAirportIcao = "KBLU"; s.invertY = true;
+        saveSettingsFile(".arifs-test-settings.txt", s);
+        Settings s2; loadSettingsFile(".arifs-test-settings.txt", s2);
+        std::remove(".arifs-test-settings.txt");
+        check("save/settings", s2.graphicsPreset == 4 && std::abs(s2.volume - 0.33) < 1e-6 &&
+                  s2.lastAirportIcao == "KBLU" && s2.invertY,
+              fmt("preset=%d vol=%.2f apt=%s", s2.graphicsPreset, s2.volume, s2.lastAirportIcao.c_str()));
+    }
+
+    // ---------- Weather gusts ----------
+    {
+        WeatherSim calmW(42), stormW(42);
+        WeatherState calm = weatherPreset("Clear");
+        WeatherState storm = weatherPreset("Storm");
+        double calmSum = 0, stormSum = 0;
+        int n = 3600;
+        for (int i = 0; i < n; i++) {
+            calmSum += calmW.update(DT, calm).length();
+            stormSum += stormW.update(DT, storm).length();
+        }
+        check("weather/storm-gusts", stormSum / n > calm.gustAmp + storm.gustAmp * 0.5 && stormSum > calmSum * 1.8,
+              fmt("calmWind=%.2f stormWind=%.2f (m/s mean)", calmSum / n, stormSum / n));
+    }
+
+    std::printf("%s (%d failures)\n", g_fail == 0 ? "ALL TESTS PASSED" : "TESTS FAILED", g_fail);
+    return g_fail == 0 ? 0 : 1;
+}
