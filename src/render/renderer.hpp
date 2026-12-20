@@ -18,17 +18,24 @@ namespace arifs {
 struct GraphicsPreset {
     const char* name;
     double renderScale;
-    int shadowSize;   // 0 = off
+    int shadowSize;      // 0 = off
     int cloudCount;
     bool msaa;
     double terrainRadius;
+    int shadowEvery;     // re-render the shadow map every Nth frame (mobile perf)
 };
-inline const GraphicsPreset kGraphicsPresets[5] = {
-    {"Performance", 0.6, 0,    24,  false, 6000},
-    {"Low",         0.8, 1024, 48,  false, 8000},
-    {"Medium",      1.0, 2048, 90,  false, 12000},
-    {"High",        1.0, 2048, 150, true,  16000},
-    {"Ultra",       1.5, 4096, 240, false, 20000},
+inline const GraphicsPreset kGraphicsPresets[8] = {
+    {"Performance", 0.6, 0,    24,  false, 6000,  1},
+    {"Low",         0.8, 1024, 48,  false, 8000,  1},
+    {"Medium",      1.0, 2048, 90,  false, 12000, 1},
+    {"High",        1.0, 2048, 150, true,  16000, 1},
+    {"Ultra",       1.5, 4096, 240, false, 20000, 1},
+    // Dedicated Android presets (indices 5..7): tuned for mobile GPUs --
+    // lower render-scale caps (the adaptive governor reduces further),
+    // throttled shadow updates, fewer clouds, shorter view distance.
+    {"Android Performance", 0.5,  1024, 20, false, 5000,  3},
+    {"Android Balanced",    0.7,  1024, 44, false, 7500,  2},
+    {"Android High",        0.85, 2048, 80, false, 11000, 1},
 };
 const char* presetName(int idx);
 
@@ -48,6 +55,11 @@ struct SceneView {
     Vec3 shake{0, 0, 0};
     const ControlInput* pilotInput = nullptr;
     bool forceLandingLights = false;
+    // Optional interpolated aircraft transform for rendering (physics state
+    // itself is untouched). Enabled by the app's fixed-step interpolator.
+    bool useRenderPos = false;
+    Vec3 renderPos{0, 0, 0};
+    Quat renderQuat;
 };
 
 // CPU-side geometry: interleaved 12-float vertices (pos3, normal3, uv2, color4).
@@ -104,6 +116,9 @@ struct Mesh {
     std::string name;
     bool castShadow = true;
     bool receiveShadow = true;
+    Vec3 boundsCenter{0, 0, 0};   // bounding sphere in geometry space (for culling)
+    float boundsRadius = 0;
+    bool hasBounds = false;
     bool valid() const { return vao != 0; }
 };
 Mesh uploadGeom(const Geom& g, const Material& m, const std::string& name);
@@ -134,6 +149,9 @@ public:
     void shutdown();
     void resize(int w, int h);
     void setPreset(int idx);
+    // Adaptive-resolution governor override (absolute FBO scale, 0 = preset).
+    void setRenderScaleAbs(double s) { dynScaleAbs_ = s; }
+    double renderScaleAbs() const { return dynScaleAbs_ > 0 ? dynScaleAbs_ : kGraphicsPresets[presetIdx_].renderScale; }
     int presetIndex() const { return presetIdx_; }
     const GraphicsPreset& presetInfo() const { return kGraphicsPresets[presetIdx_]; }
     void render(const SceneView& view);
@@ -171,6 +189,15 @@ private:
     // Environment meshes (world-baked vertices).
     Mesh terrainMesh_, waterMesh_, skyMesh_;
     Vec3 terrainCenter_{1e18, 0, 1e18};
+    // Baked heightfield (heights + color-noise fields) sampled during terrain
+    // rebuilds: avoids ~200k analytic fBm evaluations per rebuild, which was
+    // the dominant frame-time hitch on mobile GPUs/CPUs.
+    bool heightBaked_ = false;
+    int bakeN_ = 0;
+    double bakeMin_ = -40000.0, bakeMax_ = 40000.0, bakeCell_ = 250.0;
+    std::vector<float> bakeH_, bakeN1_, bakeN2_;
+    void bakeHeightfield();
+    double sampleBaked(const std::vector<float>& g, double x, double z) const;  // NaN outside grid
     std::vector<Mesh> airportMeshes_;        // static, identity model
     std::vector<Mesh> airportShadowMeshes_;  // subset that casts shadows (indices into above w/ own models=identity)
     struct DynAirportPart {
@@ -193,6 +220,9 @@ private:
     Mat4 curPV_;
     unsigned int screenVao_ = 0, screenVbo_ = 0;
     double lastRenderTime_ = -1;
+    uint64_t frameCounter_ = 0;
+    double dynScaleAbs_ = 0;  // governor override; 0 = follow preset
+    bool shadowValid_ = false;
     Vec3 windsockPos_[2] = {Vec3{0,0,0}, Vec3{0,0,0}};
 
     // Aircraft parts (aircraft_model.cpp).

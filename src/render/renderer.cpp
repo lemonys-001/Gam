@@ -187,6 +187,20 @@ Mesh uploadGeom(const Geom& g, const Material& m, const std::string& name) {
     mesh.receiveShadow = m.receiveShadow;
     mesh.name = name;
     mesh.indexCount = (uint32_t)g.idx.size();
+    if (!g.verts.empty()) {
+        Vec3 mn{1e30, 1e30, 1e30}, mx{-1e30, -1e30, -1e30};
+        for (size_t i = 0; i + 2 < g.verts.size(); i += 12) {
+            mn.x = std::min(mn.x, (double)g.verts[i]);
+            mn.y = std::min(mn.y, (double)g.verts[i + 1]);
+            mn.z = std::min(mn.z, (double)g.verts[i + 2]);
+            mx.x = std::max(mx.x, (double)g.verts[i]);
+            mx.y = std::max(mx.y, (double)g.verts[i + 1]);
+            mx.z = std::max(mx.z, (double)g.verts[i + 2]);
+        }
+        mesh.boundsCenter = (mn + mx) * 0.5;
+        mesh.boundsRadius = (float)((mx - mn).length() * 0.5);
+        mesh.hasBounds = true;
+    }
     glGenVertexArrays(1, &mesh.vao);
     glBindVertexArray(mesh.vao);
     glGenBuffers(1, &mesh.vbo);
@@ -246,11 +260,25 @@ SunInfo Renderer::computeSun(double tod, const WeatherState& wx) {
 }
 
 const char* presetName(int idx) {
-    idx = std::max(0, std::min(4, idx));
+    idx = std::max(0, std::min(7, idx));
     return kGraphicsPresets[idx].name;
 }
 
 int Renderer::recommendedPreset(const char* glRenderer) {
+#ifdef ARIFS_GLES
+    // Android: map GPU strings to the dedicated mobile presets (5/6/7).
+    if (!glRenderer) return 6;
+    {
+        std::string r = glRenderer;
+        auto has = [&](const char* t) { return r.find(t) != std::string::npos; };
+        if (has("llvmpipe") || has("SwiftShader") || has("Software") || has("Adreno 3") ||
+            has("Adreno 4") || has("Adreno 5") || has("Mali-4") || has("Mali-T"))
+            return 5;  // Android Performance
+        if (has("Adreno 6") || has("Adreno 7") || has("Mali-G7") || has("Mali-G8") || has("Apple"))
+            return 7;  // Android High
+        return 6;      // Android Balanced
+    }
+#endif
     if (!glRenderer) return 2;
     std::string r = glRenderer;
     auto has = [&](const char* s) { return r.find(s) != std::string::npos; };
@@ -577,9 +605,10 @@ void Renderer::shutdown() {
 
 void Renderer::ensureFbo() {
     const GraphicsPreset& p = kGraphicsPresets[presetIdx_];
-    int w = std::max(64, (int)std::lround(winW_ * p.renderScale));
-    int h = std::max(64, (int)std::lround(winH_ * p.renderScale));
-    bool want = (std::abs(p.renderScale - 1.0) > 0.01) || p.msaa;
+    double effScale = dynScaleAbs_ > 0 ? dynScaleAbs_ : p.renderScale;
+    int w = std::max(64, (int)std::lround(winW_ * effScale));
+    int h = std::max(64, (int)std::lround(winH_ * effScale));
+    bool want = (std::abs(effScale - 1.0) > 0.01) || p.msaa;
     if (!want) { useFbo_ = false; fboW_ = winW_; fboH_ = winH_; return; }
     if (useFbo_ && fboW_ == w && fboH_ == h) return;
     useFbo_ = true;
@@ -622,6 +651,7 @@ void Renderer::ensureShadow() {
     int sz = kGraphicsPresets[presetIdx_].shadowSize;
     if (sz == shadowSize_ && (sz == 0 || shadowFbo_ != 0)) return;
     shadowSize_ = sz;
+    shadowValid_ = false;
     if (shadowTex_) { glDeleteTextures(1, &shadowTex_); shadowTex_ = 0; }
     if (shadowFbo_) { glDeleteFramebuffers(1, &shadowFbo_); shadowFbo_ = 0; }
     if (sz <= 0) return;
@@ -647,7 +677,8 @@ void Renderer::resize(int w, int h) {
 }
 
 void Renderer::setPreset(int idx) {
-    presetIdx_ = std::max(0, std::min(4, idx));
+    presetIdx_ = std::max(0, std::min(7, idx));
+    dynScaleAbs_ = 0;  // governor re-derives from the new preset cap
     fboW_ = 0;
     ensureFbo();
     ensureShadow();
@@ -742,7 +773,14 @@ void Renderer::drawMeshLit(Mesh& m, const Mat4& model, const SunInfo& sun, const
 
 void Renderer::collectAirportItems(const SceneView& v) {
     Mat4 I = Mat4::identity();
-    for (auto& m : airportMeshes_) addItem(drawList_, &m, I);
+    // Distance culling: skip airport geometry far beyond the view radius
+    // (e.g. the other airport 14 km away) to save draw calls on mobile.
+    double cullDist = kGraphicsPresets[presetIdx_].terrainRadius * 1.25;
+    for (auto& m : airportMeshes_) {
+        if (m.hasBounds && (m.boundsCenter - v.camera.pos).length() > cullDist + m.boundsRadius)
+            continue;
+        addItem(drawList_, &m, I);
+    }
     if (!v.weather || !world_ || world_->airports().empty()) return;
     const WeatherState& wx = *v.weather;
     SunInfo sun = computeSun(wx.timeOfDay, wx);
@@ -796,6 +834,7 @@ void Renderer::render(const SceneView& v) {
     if (!ready_ || !v.world || !v.weather) return;
     using namespace std::chrono;
     double now = duration_cast<duration<double>>(steady_clock::now().time_since_epoch()).count();
+    frameCounter_++;
     if (lastRenderTime_ > 0) frameDt_ = std::max(0.001, std::min(0.1, now - lastRenderTime_));
     lastRenderTime_ = now;
     ensureFbo();
@@ -818,17 +857,22 @@ void Renderer::render(const SceneView& v) {
     collectAirportItems(v);
     if (v.aircraft) {
         const FlightModel& fm = v.aircraft->model();
-        Mat4 acMat = Mat4::translation(fm.state.pos.x, fm.state.pos.y, fm.state.pos.z) * Mat4::fromQuat(fm.state.quat);
+        Vec3 acPosNow = v.useRenderPos ? v.renderPos : fm.state.pos;
+        Quat acQuatNow = v.useRenderPos ? v.renderQuat : fm.state.quat;
+        Mat4 acMat = Mat4::translation(acPosNow.x, acPosNow.y, acPosNow.z) * Mat4::fromQuat(acQuatNow);
         collectAircraftItems(v, acMat);
     }
     if (waterMesh_.valid()) addItem(transparentList_, &waterMesh_, I);
 
     // shadow camera
-    Vec3 shadowCenter = v.aircraft ? v.aircraft->model().state.pos : v.camera.target;
+    Vec3 shadowCenter = v.useRenderPos ? v.renderPos
+                                       : (v.aircraft ? v.aircraft->model().state.pos : v.camera.target);
     Vec3 lightPos = shadowCenter + sun.dirToSun * 450.0;
     Vec3 lightUp = std::abs(sun.dirToSun.y) > 0.92 ? Vec3{0, 0, 1} : Vec3{0, 1, 0};
     Mat4 lightVP = Mat4::ortho(-185, 185, -185, 185, 40, 1000) * lookAt(lightPos, shadowCenter, lightUp);
-    if (shadowFbo_ && shadowSize_ > 0) {
+    int shadowEvery = std::max(1, kGraphicsPresets[presetIdx_].shadowEvery);
+    bool doShadow = !shadowValid_ || (frameCounter_ % (uint64_t)shadowEvery == 0);
+    if (shadowFbo_ && shadowSize_ > 0 && doShadow) {
         glBindFramebuffer(GL_FRAMEBUFFER, shadowFbo_);
         glViewport(0, 0, shadowSize_, shadowSize_);
         glClear(GL_DEPTH_BUFFER_BIT);
@@ -844,6 +888,7 @@ void Renderer::render(const SceneView& v) {
             glBindVertexArray(it.mesh->vao);
             glDrawElements(GL_TRIANGLES, (GLsizei)it.mesh->indexCount, GL_UNSIGNED_INT, nullptr);
         }
+        shadowValid_ = true;
     }
 
     unsigned int target = useFbo_ ? (msaaFbo_ ? msaaFbo_ : fbo_) : 0;

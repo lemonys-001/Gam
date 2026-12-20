@@ -1175,6 +1175,9 @@ void paintOverhead(Canvas& c, const A320Systems& sys, const SurfaceCmd& sf) {
 
 void Renderer::updateCockpitDisplays(const SceneView& v) {
     if (!v.aircraft) return;
+    // Cockpit displays are invisible from exterior cameras: skip the CPU
+    // canvas repaints + texture uploads entirely (major mobile saving).
+    if (!v.cockpitView) return;
     AircraftParts& P = acParts_;
     double now = lastRenderTime_;
     if (P.lastDisplayUpdate > 0 && now - P.lastDisplayUpdate < 0.09) return;
@@ -1187,10 +1190,40 @@ void Renderer::updateCockpitDisplays(const SceneView& v) {
     P.pfdTex.uploadTex();
     if (v.world && v.weather) paintND(P.ndTex, tm, sys, *v.world, fm.state.pos, *v.weather);
     P.ndTex.uploadTex();
-    paintECAMU(P.ecamUTex, sys);
-    P.ecamUTex.uploadTex();
-    paintECAML(P.ecamLTex, sys);
-    P.ecamLTex.uploadTex();
+    // ECAM pages change slowly: repaint only when a quantized signature of
+    // the underlying state changes (plus a periodic refresh for blinkers).
+    auto mixSig = [](uint64_t& h, uint64_t v) { h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2); };
+    uint64_t sig = 1469598103934665603ULL;
+    auto qi = [&](double v) { return (uint64_t)std::llround(v); };
+    mixSig(sig, qi(sys.engines[0].n1 * 2));
+    mixSig(sig, qi(sys.engines[1].n1 * 2));
+    mixSig(sig, qi(sys.engines[0].egt / 10));
+    mixSig(sig, qi(sys.engines[1].egt / 10));
+    mixSig(sig, qi(sys.apuN * 2));
+    mixSig(sig, qi(sys.fuelKg / 25));
+    mixSig(sig, qi(sys.hydGreen * 20));
+    mixSig(sig, qi(sys.hydYellow * 20));
+    mixSig(sig, qi(sys.hydBlue * 20));
+    mixSig(sig, qi(sys.gearPos * 20));
+    mixSig(sig, qi(sys.flapAngleDeg * 2));
+    mixSig(sig, qi(sys.speedbrakeActual * 20));
+    mixSig(sig, (uint64_t)((sys.bat1 ? 1 : 0) | (sys.bat2 ? 2 : 0) | (sys.extPower ? 4 : 0) |
+                            (sys.apuRunning ? 8 : 0) | (sys.parkingBrake ? 16 : 0) |
+                            (sys.gearLeverDown ? 32 : 0)));
+    mixSig(sig, (uint64_t)sys.ecam.size());
+    mixSig(sig, qi((sys.thrustN[0] + sys.thrustN[1]) / 5000));
+    if (sys.masterWarning) mixSig(sig, (uint64_t)((int)(now * 2) & 1));
+    static thread_local uint64_t lastSig = 0;
+    static thread_local double lastEcamPaint = -1.0;
+    bool ecamDirty = (sig != lastSig) || lastEcamPaint < 0 || (now - lastEcamPaint > 1.0);
+    if (ecamDirty) {
+        lastSig = sig;
+        lastEcamPaint = now;
+        paintECAMU(P.ecamUTex, sys);
+        P.ecamUTex.uploadTex();
+        paintECAML(P.ecamLTex, sys);
+        P.ecamLTex.uploadTex();
+    }
     static thread_local double lastOh = -1.0;
     if (lastOh < 0 || now - lastOh > 0.5) {
         lastOh = now;

@@ -141,6 +141,16 @@ static int arifsMain(int /*argc*/, char** /*argv*/) {
     Vec3 chasePos = aircraft.model().state.pos + Vec3{-40, 6, 0};
     double simAcc = 0;
     double fpsEma = 60;
+    // Render interpolation: physics runs at fixed 120 Hz; the renderer draws
+    // between the previous and current physics states for smooth motion at
+    // any display refresh / frame rate.
+    Vec3 prevPos = aircraft.model().state.pos;
+    Quat prevQuat = aircraft.model().state.quat;
+    Vec3 interpPos = prevPos;
+    Quat interpQuat = prevQuat;
+    // Adaptive resolution governor state (mobile GPUs are fragment-bound).
+    double govTimer = 0;
+    double dynAbs = renderer.presetInfo().renderScale;
     bool prevMasterWarning = false;
     SpawnCfg lastCfg;
     auto applySpawn = [&](int aptIdx, int mode, const std::string& wxId, double tod) {
@@ -181,6 +191,26 @@ static int arifsMain(int /*argc*/, char** /*argv*/) {
         lastT = nowT;
         elapsed += frameDt;
         fpsEma = fpsEma * 0.92 + (1.0 / std::max(1e-4, frameDt)) * 0.08;
+
+        // ---- adaptive resolution governor: bias the FBO scale toward the
+        // preset's frame-time target (only between a floor and the preset
+        // cap). Periodically re-evaluated; cheap and self-correcting.
+        govTimer += frameDt;
+        if (govTimer > 0.6 && state == AppState::Flying) {
+            govTimer = 0;
+            static const double kTargetMs[8] = {33, 26, 22, 17, 17, 33, 26, 17};
+            double targetMs = kTargetMs[std::max(0, std::min(7, renderer.presetIndex()))];
+            double emaMs = 1000.0 / std::max(1.0, fpsEma);
+            double cap = renderer.presetInfo().renderScale;
+            double want = dynAbs;
+            if (emaMs > targetMs * 1.12) want = dynAbs * 0.88;
+            else if (emaMs < targetMs * 0.78) want = dynAbs * 1.06;
+            want = std::max(0.32, std::min(cap, want));
+            if (std::abs(want - dynAbs) > cap * 0.015) {
+                dynAbs = want;
+                renderer.setRenderScaleAbs(dynAbs);
+            }
+        }
 
         if (!input.poll()) break;
 
@@ -256,6 +286,9 @@ static int arifsMain(int /*argc*/, char** /*argv*/) {
 
         // ---- simulation (fixed 120 Hz steps)
         if (!paused) {
+            const FlightState& stNow = aircraft.model().state;
+            prevPos = stNow.pos;
+            prevQuat = stNow.quat;
             simAcc += frameDt;
             const double h = 1.0 / 120.0;
             int steps = 0;
@@ -266,6 +299,15 @@ static int arifsMain(int /*argc*/, char** /*argv*/) {
                 steps++;
             }
             if (steps >= 24) simAcc = 0;
+            // Interpolate render transform between physics steps.
+            const FlightState& stNew = aircraft.model().state;
+            double alpha = std::max(0.0, std::min(1.0, simAcc / h));
+            if ((stNew.pos - prevPos).length() > 400.0) {
+                prevPos = stNew.pos;  // teleport (spawn/load): snap, don't swoop
+                prevQuat = stNew.quat;
+            }
+            interpPos = prevPos + (stNew.pos - prevPos) * alpha;
+            interpQuat = Quat::slerp(prevQuat, stNew.quat, alpha);
             // world clock: 1 game-hour per real minute
             aircraft.weather.timeOfDay = std::fmod(aircraft.weather.timeOfDay + frameDt / 60.0, 24.0);
             if (aircraft.weather.timeOfDay < 0) aircraft.weather.timeOfDay += 24.0;
@@ -275,8 +317,8 @@ static int arifsMain(int /*argc*/, char** /*argv*/) {
         CameraFrame cam;
         cam.fovRad = 1.05;
         const FlightModel& fm = aircraft.model();
-        Vec3 acPos = fm.state.pos;
-        Quat q = fm.state.quat;
+        Vec3 acPos = interpPos;
+        Quat q = interpQuat;
         Vec3 shake{0, 0, 0};
         if (state == AppState::Menu) {
             double a = elapsed * 0.07;
@@ -335,6 +377,9 @@ static int arifsMain(int /*argc*/, char** /*argv*/) {
         view.shake = shake;
         view.pilotInput = &input.controls();
         view.forceLandingLights = landingLights;
+        view.useRenderPos = true;
+        view.renderPos = interpPos;
+        view.renderQuat = interpQuat;
         renderer.render(view);
 
         // ---- UI
@@ -369,6 +414,7 @@ static int arifsMain(int /*argc*/, char** /*argv*/) {
             ui.settings.graphicsPreset = Renderer::recommendedPreset(rend ? rend : "");
             settings = ui.settings;
             renderer.setPreset(settings.graphicsPreset);
+            dynAbs = renderer.presetInfo().renderScale;
             settings.renderScale = renderer.presetInfo().renderScale;
             settings.shadows = renderer.presetInfo().shadowSize > 0;
             saveSettingsFile(settingsPath, settings);
@@ -382,7 +428,10 @@ static int arifsMain(int /*argc*/, char** /*argv*/) {
             saveSettingsFile(settingsPath, settings);
             input.setSettings(InputSettings{settings.sensitivity, settings.invertY, settings.deadzone, settings.gyroControl});
             audio.setVolume((float)settings.volume);
-            if (settings.graphicsPreset != renderer.presetIndex()) renderer.setPreset(settings.graphicsPreset);
+            if (settings.graphicsPreset != renderer.presetIndex()) {
+                renderer.setPreset(settings.graphicsPreset);
+                dynAbs = renderer.presetInfo().renderScale;
+            }
         }
 
         // ---- UI actions

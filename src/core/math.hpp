@@ -91,6 +91,23 @@ struct Quat {
         if (l < 1e-12) return {1, 0, 0, 0};
         return {w / l, x / l, y / l, z / l};
     }
+    // Spherical interpolation (for render interpolation between physics steps).
+    static Quat slerp(const Quat& a, const Quat& b, double t) {
+        Quat bb = b;
+        double d = a.w * bb.w + a.x * bb.x + a.y * bb.y + a.z * bb.z;
+        if (d < 0.0) { bb = {-bb.w, -bb.x, -bb.y, -bb.z}; d = -d; }
+        if (d > 0.9995) {
+            Quat r{a.w + t * (bb.w - a.w), a.x + t * (bb.x - a.x),
+                   a.y + t * (bb.y - a.y), a.z + t * (bb.z - a.z)};
+            return r.normalized();
+        }
+        double th = std::acos(std::min(1.0, d));
+        double s = std::sin(th);
+        double wa = std::sin((1.0 - t) * th) / s;
+        double wb = std::sin(t * th) / s;
+        return {wa * a.w + wb * bb.w, wa * a.x + wb * bb.x,
+                wa * a.y + wb * bb.y, wa * a.z + wb * bb.z};
+    }
     // Rotate vector from body to world.
     Vec3 rotate(const Vec3& v) const {
         Vec3 u{x, y, z};
