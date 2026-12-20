@@ -1,0 +1,66 @@
+plugins {
+    id 'com.android.application'
+}
+
+// Optional release signing: set ARIFS_KEYSTORE (path), ARIFS_KEYSTORE_PASSWORD,
+// ARIFS_KEY_ALIAS and ARIFS_KEY_PASSWORD (e.g. as CI secrets) to produce a
+// store-signed release APK. Without them the release build stays unsigned and
+// CI falls back to a debug-signed, installable APK.
+def ksPath = System.getenv('ARIFS_KEYSTORE')
+
+android {
+    namespace = "com.arifs.flightsim"
+    compileSdkVersion 34
+    defaultConfig {
+        applicationId "com.arifs.flightsim"
+        minSdkVersion 26
+        targetSdkVersion 34
+        versionCode 1
+        versionName "1.0.0"
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
+        externalNativeBuild {
+            cmake {
+                arguments "-DANDROID_PLATFORM=android-26", "-DANDROID_STL=c++_static"
+                abiFilters 'arm64-v8a'
+            }
+        }
+    }
+    signingConfigs {
+        if (ksPath) {
+            release {
+                storeFile file(ksPath)
+                storePassword System.getenv('ARIFS_KEYSTORE_PASSWORD')
+                keyAlias System.getenv('ARIFS_KEY_ALIAS')
+                keyPassword System.getenv('ARIFS_KEY_PASSWORD')
+            }
+        }
+    }
+    buildTypes {
+        release {
+            minifyEnabled false
+            if (ksPath) signingConfig signingConfigs.release
+        }
+        debug {
+            minifyEnabled false
+        }
+    }
+    externalNativeBuild {
+        cmake {
+            path 'src/main/cpp/CMakeLists.txt'
+            version '3.22.1'
+        }
+    }
+    packaging {
+        jniLibs {
+            useLegacyPackaging true
+        }
+    }
+    lint {
+        abortOnError = false
+    }
+}
+
+dependencies {
+}

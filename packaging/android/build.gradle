@@ -1,0 +1,16 @@
+// Top-level build file for ariFS (Android).
+buildscript {
+    repositories {
+        mavenCentral()
+        google()
+    }
+    dependencies {
+        classpath 'com.android.tools.build:gradle:8.7.3'
+    }
+}
+// Project repositories are declared centrally in settings.gradle
+// (dependencyResolutionManagement); only the buildscript classpath needs
+// repositories here.
+task clean(type: Delete) {
+    delete rootProject.buildDir
+}
