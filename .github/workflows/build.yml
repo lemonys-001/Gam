@@ -197,8 +197,10 @@ jobs:
           fi
           rc=$?
           if [ $rc -ne 0 ]; then
-            grep -iE "error:|FAILURE|What went wrong|Could not|failed" gradle.log | head -40 | while IFS= read -r l; do echo "::error::GRADLE: $l"; done
-            tail -60 gradle.log
+            grep -E "error:" gradle.log | head -40 | while IFS= read -r l; do echo "::error::COMPILE: $l"; done
+            sed -n '/What went wrong/,/^$/p' gradle.log | head -80 | while IFS= read -r l; do echo "::error::GRADLE: $l"; done
+            grep -iE "FAILURE|Could not|failed to|error" gradle.log | head -20 | while IFS= read -r l; do echo "::error::GRADLE2: $l"; done
+            tail -40 gradle.log
             exit 1
           fi
       - name: Collect APK
