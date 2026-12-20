@@ -13,7 +13,7 @@
 
 namespace arifs {
 
-enum class UiScreen { Menu, Setup, Settings, Controls, Flight, Pause };
+enum class UiScreen { Menu, Setup, Settings, Controls, Flight, Pause, Mcdu };
 
 struct UiFrameData {
     const Telemetry* tm = nullptr;
@@ -37,6 +37,8 @@ struct UiActionsOut {
     std::string weatherId = "Clear";
     double timeOfDay = 10.0;
     bool resume = false;
+    bool openMcdu = false;
+    bool closeMcdu = false;
     bool saveFlight = false;
     bool loadFlight = false;
     bool restartFlight = false;

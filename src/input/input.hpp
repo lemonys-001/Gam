@@ -18,6 +18,7 @@ enum class UiAction {
     TimeNext, TimePrev, LandingLights,
     Engine1Start, Engine2Start, APU, Battery1, Battery2, ExtPower,
     FailEng1, FailEng2, FailHydBlue, FailGearStuck, FailAPU, ClearFailures,
+    ReverserToggle, McduToggle,
     Count
 };
 

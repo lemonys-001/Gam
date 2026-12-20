@@ -134,7 +134,23 @@ static int arifsMain(int /*argc*/, char** /*argv*/) {
     AppState state = AppState::Menu;
     bool paused = false;
     bool quit = false;
-    int camMode = 0;  // 0 chase, 1 cockpit
+    // Camera modes: 0 chase, 1 captain, 2 first officer, 3 overhead,
+    // 4 pedestal, 5 panel, 6 external front, 7 external rear, 8 wing L, 9 wing R.
+    int camMode = 0;
+    int prevCamMode = -1;
+    Vec3 smoothLocalPos{0, 0, 0}, smoothLocalTgt{0, 0, 0};  // aircraft-local, for transitions
+    bool smoothLocalInit = false;
+    Vec3 lastCamPos{0, 0, 0}, lastCamTgt{0, 0, 0}, lastCamUp{0, 1, 0};
+    double lastCamFov = 1.05;
+    bool lastCamValid = false;
+    double fovScale = 1.0;  // pinch zoom (1 = preset)
+    // Cockpit pointer interaction state
+    bool ptrDown = false;
+    double ptrDownX = 0, ptrDownY = 0, ptrLastX = 0, ptrLastY = 0, ptrStartT = 0;
+    double lastEmptyTapT = -1e9;
+    double prevPinchDist = 0;
+    CockpitHotspotId ptrHit = CockpitHotspotId::None;
+    CockpitHotspotId ptrDragging = CockpitHotspotId::None;
     bool seatLeft = true;
     bool landingLights = false;
     double lookYaw = 0, lookPitch = 0;
@@ -250,9 +266,19 @@ static int arifsMain(int /*argc*/, char** /*argv*/) {
                 if (sys.ap.vsMode) sys.ap.vsSelFpm = std::max(-6000.0, sys.ap.vsSelFpm - 100.0);
                 else sys.ap.altSelFt = std::max(0.0, sys.ap.altSelFt - 500.0);
             }
-            if (input.pressed(UiAction::CameraNext)) { camMode = 1 - camMode; lookYaw = lookPitch = 0; }
-            if (input.pressed(UiAction::CameraPrev)) { camMode = 1 - camMode; lookYaw = lookPitch = 0; }
-            if (input.pressed(UiAction::SeatToggle)) { seatLeft = !seatLeft; lookYaw = lookPitch = 0; }
+            if (input.pressed(UiAction::CameraNext)) { camMode = (camMode + 1) % 10; lookYaw = lookPitch = 0; fovScale = 1.0; }
+            if (input.pressed(UiAction::CameraPrev)) { camMode = (camMode + 9) % 10; lookYaw = lookPitch = 0; fovScale = 1.0; }
+            if (input.pressed(UiAction::SeatToggle)) {
+                seatLeft = !seatLeft;
+                camMode = seatLeft ? 1 : 2;
+                lookYaw = lookPitch = 0;
+            }
+            if (input.pressed(UiAction::ReverserToggle)) { cmd.reverser = !cmd.reverser; audio.click(); }
+            if (input.pressed(UiAction::McduToggle)) {
+                if (ui.screen() == UiScreen::Mcdu) ui.setScreen(UiScreen::Flight);
+                else ui.setScreen(UiScreen::Mcdu);
+                audio.click();
+            }
             if (input.pressed(UiAction::LandingLights)) landingLights = !landingLights;
             if (input.pressed(UiAction::Battery1)) sys.setBattery(0, !sys.bat1);
             if (input.pressed(UiAction::Battery2)) sys.setBattery(1, !sys.bat2);
@@ -282,6 +308,145 @@ static int arifsMain(int /*argc*/, char** /*argv*/) {
         } else {
             // menu: allow pause action to do nothing; consume edges to avoid leaks into flight
             (void)input.pressed(UiAction::Pause);
+        }
+
+        // ---- cockpit hotspot interaction (tap / drag / pinch-to-zoom) ----
+        {
+            auto raycastHotspot = [&](double px, double py) -> CockpitHotspotId {
+                if (!lastCamValid) return CockpitHotspotId::None;
+                Vec3 fwd = (lastCamTgt - lastCamPos).normalized();
+                Vec3 right = fwd.cross(lastCamUp).normalized();
+                Vec3 up2 = right.cross(fwd);
+                double aspect = (double)std::max(1, winW) / (double)std::max(1, winH);
+                double ndcX = (px / std::max(1, winW)) * 2.0 - 1.0;
+                double ndcY = 1.0 - (py / std::max(1, winH)) * 2.0;
+                double th = std::tan(0.5 * lastCamFov * fovScale);
+                Vec3 dir = (fwd + right * (ndcX * th * aspect) + up2 * (ndcY * th)).normalized();
+                CockpitHotspotId best = CockpitHotspotId::None;
+                double bestT = 1e18;
+                for (const auto& hs : renderer.cockpitHotspots()) {
+                    Vec3 c = interpPos + interpQuat.rotate(hs.center);
+                    Vec3 oc = c - lastCamPos;
+                    double tca = oc.dot(dir);
+                    if (tca < 0.1) continue;
+                    double d2 = oc.dot(oc) - tca * tca;
+                    double r = hs.radius * (1.0 + tca * 0.015);
+                    if (d2 > r * r) continue;
+                    if (tca < bestT) { bestT = tca; best = hs.id; }
+                }
+                return best;
+            };
+            auto activateHotspot = [&](CockpitHotspotId id) {
+                switch (id) {
+                    case CockpitHotspotId::Bat1: sys.setBattery(0, !sys.bat1); break;
+                    case CockpitHotspotId::Bat2: sys.setBattery(1, !sys.bat2); break;
+                    case CockpitHotspotId::ExtPwr: sys.setExternalPower(!sys.extPower); break;
+                    case CockpitHotspotId::Apu:
+                        if (sys.apuRunning) sys.stopAPU(); else sys.startAPU();
+                        break;
+                    case CockpitHotspotId::Eng1:
+                        if (sys.engines[0].running() || sys.engines[0].mode == EngineState::Mode::Starting) sys.stopEngine(0);
+                        else sys.startEngine(0);
+                        break;
+                    case CockpitHotspotId::Eng2:
+                        if (sys.engines[1].running() || sys.engines[1].mode == EngineState::Mode::Starting) sys.stopEngine(1);
+                        else sys.startEngine(1);
+                        break;
+                    case CockpitHotspotId::LandLights: landingLights = !landingLights; break;
+                    case CockpitHotspotId::GearLever: cmd.gearDownCmd = !cmd.gearDownCmd; break;
+                    case CockpitHotspotId::FlapLever: cmd.flapLever = (cmd.flapLever + 1) % 5; break;
+                    case CockpitHotspotId::SpeedbrakeLever: cmd.speedbrake = cmd.speedbrake > 0.5 ? 0.0 : 1.0; break;
+                    case CockpitHotspotId::EcamlPage: sys.ecamLowerPage = (sys.ecamLowerPage + 1) % 4; break;
+                    case CockpitHotspotId::Mcdu: ui.setScreen(UiScreen::Mcdu); break;
+                    default: break;
+                }
+                audio.click();
+            };
+            bool interactOk = state == AppState::Flying && !paused && ui.screen() == UiScreen::Flight;
+            // Primary pointer: mouse, else first active touch finger.
+            double px = -1, py = -1;
+            bool pDown = false;
+            int touchCount = 0;
+            double pinchD = 0;
+            {
+                const FingerState* f0 = nullptr;
+                const FingerState* f1 = nullptr;
+                for (const auto& f : input.fingers) {
+                    if (!f.down) continue;
+                    touchCount++;
+                    if (!f0) f0 = &f;
+                    else if (!f1) f1 = &f;
+                }
+                if (touchCount >= 2 && f0 && f1)
+                    pinchD = std::hypot((double)f0->x - f1->x, (double)f0->y - f1->y);
+                if (input.mouseDown) { px = input.mouseX; py = input.mouseY; pDown = true; }
+                else if (f0) { px = f0->x; py = f0->y; pDown = true; }
+            }
+            bool downEdge = pDown && !ptrDown;
+            bool upEdge = !pDown && ptrDown;
+            if (downEdge) {
+                ptrDownX = px; ptrDownY = py; ptrLastX = px; ptrLastY = py;
+                ptrStartT = elapsed;
+                ptrHit = interactOk ? raycastHotspot(px, py) : CockpitHotspotId::None;
+                ptrDragging = (ptrHit == CockpitHotspotId::Throttle || ptrHit == CockpitHotspotId::FcuSpd ||
+                               ptrHit == CockpitHotspotId::FcuHdg || ptrHit == CockpitHotspotId::FcuAlt)
+                                  ? ptrHit : CockpitHotspotId::None;
+            }
+            if (pDown && ptrDragging != CockpitHotspotId::None && interactOk) {
+                double dx = px - ptrLastX, dy = py - ptrLastY;
+                switch (ptrDragging) {
+                    case CockpitHotspotId::Throttle:
+                        cmd.throttle = std::max(0.0, std::min(1.0, cmd.throttle - dy * 0.0035));
+                        break;
+                    case CockpitHotspotId::FcuHdg:
+                        sys.ap.hdgSelDeg = wrap360(sys.ap.hdgSelDeg + dx * 0.06);
+                        break;
+                    case CockpitHotspotId::FcuAlt:
+                        sys.ap.altSelFt = std::max(0.0, std::min(45000.0, sys.ap.altSelFt - dy * 3.0));
+                        break;
+                    case CockpitHotspotId::FcuSpd:
+                        sys.ap.spdSelKt = std::max(0.0, std::min(399.0, sys.ap.spdSelKt - dy * 0.12));
+                        break;
+                    default: break;
+                }
+            }
+            if (upEdge) {
+                if (ptrDragging == CockpitHotspotId::FcuAlt)
+                    sys.ap.altSelFt = std::round(sys.ap.altSelFt / 100.0) * 100.0;
+                if (ptrDragging == CockpitHotspotId::FcuSpd)
+                    sys.ap.spdSelKt = std::round(sys.ap.spdSelKt);
+                double moved = std::hypot(ptrLastX - ptrDownX, ptrLastY - ptrDownY);
+                double held = elapsed - ptrStartT;
+                if (interactOk && moved < 18.0 && held < 0.45) {
+                    if (ptrHit != CockpitHotspotId::None &&
+                        ptrHit != CockpitHotspotId::Throttle && ptrHit != CockpitHotspotId::FcuSpd &&
+                        ptrHit != CockpitHotspotId::FcuHdg && ptrHit != CockpitHotspotId::FcuAlt) {
+                        activateHotspot(ptrHit);
+                        lastEmptyTapT = -1e9;
+                    } else if (ptrHit == CockpitHotspotId::None) {
+                        if (elapsed - lastEmptyTapT < 0.35) {  // double-tap empty space: reset view
+                            lookYaw = lookPitch = 0;
+                            fovScale = 1.0;
+                            lastEmptyTapT = -1e9;
+                        } else {
+                            lastEmptyTapT = elapsed;
+                        }
+                    }
+                }
+                ptrDragging = CockpitHotspotId::None;
+                ptrHit = CockpitHotspotId::None;
+            }
+            // Pinch-to-zoom (two fingers, interior cameras)
+            if (interactOk && pinchD > 0 && camMode >= 1 && camMode <= 5) {
+                if (prevPinchDist > 0 && pinchD > 1)
+                    fovScale = std::max(0.55, std::min(1.5, fovScale * prevPinchDist / pinchD));
+                prevPinchDist = pinchD;
+            } else {
+                prevPinchDist = 0;
+            }
+            if (pDown) { ptrLastX = px; ptrLastY = py; }
+            ptrDown = pDown;
+            if (!interactOk) { ptrDragging = CockpitHotspotId::None; ptrHit = CockpitHotspotId::None; }
         }
 
         // ---- simulation (fixed 120 Hz steps)
@@ -314,12 +479,28 @@ static int arifsMain(int /*argc*/, char** /*argv*/) {
         }
 
         // ---- camera
+        // Modes: 0 chase, 1 captain, 2 first officer, 3 overhead, 4 pedestal,
+        // 5 panel, 6 external front, 7 external rear, 8 left wing, 9 right wing.
+        // Non-chase modes compute desired positions in aircraft-local space and
+        // damp toward them (smooth transitions that track the aircraft rigidly).
         CameraFrame cam;
         cam.fovRad = 1.05;
         const FlightModel& fm = aircraft.model();
         Vec3 acPos = interpPos;
         Quat q = interpQuat;
         Vec3 shake{0, 0, 0};
+        bool lookDragFree = ptrDragging == CockpitHotspotId::None;
+        auto updLook = [&](double sens) {
+            if (!lookDragFree) return;
+            float dxPix = input.lookDX, dyPix = input.lookDY;
+            lookYaw = std::max(-2.7, std::min(2.7, lookYaw + dxPix * sens));
+            lookPitch = std::max(-1.25, std::min(1.15, lookPitch - dyPix * sens));
+        };
+        auto lookDir = [&](double baseYaw, double basePitch) {
+            double dy = lookYaw + baseYaw, dp = lookPitch + basePitch;
+            return Vec3{(float)(std::cos(dp) * std::cos(dy)), (float)(std::cos(dp) * std::sin(dy)),
+                        (float)(-std::sin(dp))};
+        };
         if (state == AppState::Menu) {
             double a = elapsed * 0.07;
             Vec3 center = acPos + Vec3{0, 1.0, 0};
@@ -327,29 +508,99 @@ static int arifsMain(int /*argc*/, char** /*argv*/) {
             cam.target = center;
             cam.up = {0, 1, 0};
             cam.fovRad = 0.95;
-        } else if (camMode == 1) {
-            // cockpit
-            float dxPix = input.lookDX, dyPix = input.lookDY;
-            lookYaw = std::max(-2.7, std::min(2.7, lookYaw + dxPix * 0.0035));
-            lookPitch = std::max(-1.25, std::min(1.0, lookPitch - dyPix * 0.0035));
-            double dirYaw = lookYaw, dirPitch = lookPitch - 0.05;
-            Vec3 eyeLocal{15.9f, seatLeft ? -0.55f : 0.55f, -0.85f};
-            Vec3 eye = acPos + q.rotate(eyeLocal);
+            smoothLocalInit = false;
+        } else if (camMode >= 1 && camMode <= 5) {
+            // Cockpit family
+            updLook(0.0035);
+            Vec3 eyeLocal;
+            double basePitch = -0.05;
+            switch (camMode) {
+                case 1: eyeLocal = {15.9f, seatLeft ? -0.55f : 0.55f, -0.85f}; break;
+                case 2: eyeLocal = {15.9f, 0.55f, -0.85f}; break;
+                case 3: eyeLocal = {14.30f, 0, -0.55f}; basePitch = 0.82; break;
+                case 4: eyeLocal = {14.15f, 0, 0.15f}; basePitch = -0.55; break;
+                default: eyeLocal = {14.65f, 0, -0.50f}; basePitch = 0.10; break;
+            }
+            Vec3 dirBody = lookDir(0.0, basePitch);
+            Vec3 wantPosL = eyeLocal;
+            Vec3 wantTgtL = eyeLocal + dirBody * 12.0;
+            if (!smoothLocalInit) {
+                smoothLocalPos = wantPosL;
+                smoothLocalTgt = wantTgtL;
+                smoothLocalInit = true;
+            } else if (camMode != prevCamMode && lastCamValid) {
+                // glide from wherever the previous camera was (aircraft-local)
+                smoothLocalPos = q.rotateInv(lastCamPos - acPos);
+                smoothLocalTgt = q.rotateInv(lastCamTgt - acPos);
+            }
+            double k = 1.0 - std::exp(-7.0 * frameDt);
+            smoothLocalPos = smoothLocalPos + (wantPosL - smoothLocalPos) * k;
+            smoothLocalTgt = smoothLocalTgt + (wantTgtL - smoothLocalTgt) * k;
             double thr = input.controls().throttle;
             double n1 = (sys.engines[0].n1 + sys.engines[1].n1) * 0.5;
             double amp = 0.0022 + n1 * 0.00006 + (fm.tm.onGround && fm.tm.groundSpeedMs > 1 ? 0.0025 : 0.0);
             Vec3 shLocal{std::sin(elapsed * 47.0) * amp, std::sin(elapsed * 39.0 + 1.7) * amp, std::sin(elapsed * 53.0 + 0.6) * amp * 0.7};
             shake = q.rotate(shLocal);
-            Vec3 dirBody{std::cos(dirPitch) * std::cos(dirYaw), std::cos(dirPitch) * std::sin(dirYaw), -std::sin(dirPitch)};
-            cam.pos = eye;
-            cam.target = eye + q.rotate(dirBody) * 12.0 + shake;
+            cam.pos = acPos + q.rotate(smoothLocalPos);
+            cam.target = acPos + q.rotate(smoothLocalTgt) + shake;
             cam.up = q.rotate({0, 0, -1});
-            cam.fovRad = 1.12;
+            cam.fovRad = camMode == 5 ? 1.0 : 1.12;
+        } else if (camMode == 8 || camMode == 9) {
+            // Wing-mounted cameras: look around from the wing root/tip area
+            updLook(0.0035);
+            Vec3 eyeLocal = camMode == 8 ? Vec3{-0.5f, -15.5f, -0.6f} : Vec3{-0.5f, 15.5f, -0.6f};
+            Vec3 dirBody = lookDir(0.0, -0.03);
+            Vec3 wantPosL = eyeLocal;
+            Vec3 wantTgtL = eyeLocal + dirBody * 30.0;
+            if (!smoothLocalInit) {
+                smoothLocalPos = wantPosL;
+                smoothLocalTgt = wantTgtL;
+                smoothLocalInit = true;
+            } else if (camMode != prevCamMode && lastCamValid) {
+                // glide from wherever the previous camera was (aircraft-local)
+                smoothLocalPos = q.rotateInv(lastCamPos - acPos);
+                smoothLocalTgt = q.rotateInv(lastCamTgt - acPos);
+            }
+            double k = 1.0 - std::exp(-7.0 * frameDt);
+            smoothLocalPos = smoothLocalPos + (wantPosL - smoothLocalPos) * k;
+            smoothLocalTgt = smoothLocalTgt + (wantTgtL - smoothLocalTgt) * k;
+            cam.pos = acPos + q.rotate(smoothLocalPos);
+            cam.target = acPos + q.rotate(smoothLocalTgt);
+            cam.up = q.rotate({0, 0, -1});
+            cam.fovRad = 1.15;
+        } else if (camMode == 6 || camMode == 7) {
+            // External front/rear orbit (drag to orbit around the aircraft)
+            updLook(0.004);
+            double az = (camMode == 6 ? 0.0 : kPi) + lookYaw;
+            double el = std::max(-0.4, std::min(0.95, 0.14 + lookPitch));
+            double R = camMode == 6 ? 44.0 : 48.0;
+            Vec3 wantPosL{(float)(std::cos(el) * std::cos(az) * R), (float)(std::cos(el) * std::sin(az) * R),
+                          (float)(-std::sin(el) * R)};
+            Vec3 wantTgtL{6.0f, 0, -0.5f};
+            if (!smoothLocalInit) {
+                smoothLocalPos = wantPosL;
+                smoothLocalTgt = wantTgtL;
+                smoothLocalInit = true;
+            } else if (camMode != prevCamMode && lastCamValid) {
+                // glide from wherever the previous camera was (aircraft-local)
+                smoothLocalPos = q.rotateInv(lastCamPos - acPos);
+                smoothLocalTgt = q.rotateInv(lastCamTgt - acPos);
+            }
+            double k = 1.0 - std::exp(-7.0 * frameDt);
+            smoothLocalPos = smoothLocalPos + (wantPosL - smoothLocalPos) * k;
+            smoothLocalTgt = smoothLocalTgt + (wantTgtL - smoothLocalTgt) * k;
+            cam.pos = acPos + q.rotate(smoothLocalPos);
+            cam.target = acPos + q.rotate(smoothLocalTgt);
+            Vec3 acUp = q.rotate({0, 0, -1});
+            cam.up = acUp.dot({0, 1, 0}) > 0.25 ? Vec3{0, 1, 0} : acUp;
+            cam.fovRad = 1.0;
         } else {
             // chase with look-offset orbit blend
             float dxPix = input.lookDX, dyPix = input.lookDY;
-            lookYaw = std::max(-2.4, std::min(2.4, lookYaw + dxPix * 0.004));
-            lookPitch = std::max(-1.1, std::min(1.3, lookPitch - dyPix * 0.004));
+            if (lookDragFree) {
+                lookYaw = std::max(-2.4, std::min(2.4, lookYaw + dxPix * 0.004));
+                lookPitch = std::max(-1.1, std::min(1.3, lookPitch - dyPix * 0.004));
+            }
             double decay = std::exp(-0.55 * frameDt);
             lookYaw *= decay; lookPitch *= decay;
             Vec3 offBody{-36.0, 0, -8.0};
@@ -365,7 +616,15 @@ static int arifsMain(int /*argc*/, char** /*argv*/) {
             cam.target = acPos + q.rotate({12.0f, 0, -1.0f});
             Vec3 acUp = q.rotate({0, 0, -1});
             cam.up = acUp.dot({0, 1, 0}) > 0.25 ? Vec3{0, 1, 0} : acUp;
+            smoothLocalInit = false;
         }
+        prevCamMode = camMode;
+        lastCamPos = cam.pos;
+        lastCamTgt = cam.target;
+        lastCamUp = cam.up;
+        lastCamFov = cam.fovRad;
+        lastCamValid = true;
+        cam.fovRad *= fovScale;
 
         // ---- render scene
         SceneView view;
@@ -373,7 +632,7 @@ static int arifsMain(int /*argc*/, char** /*argv*/) {
         view.world = &world;
         view.weather = &aircraft.weather;
         view.camera = cam;
-        view.cockpitView = (state == AppState::Flying && camMode == 1);
+        view.cockpitView = (state == AppState::Flying && camMode >= 1 && camMode <= 5);
         view.shake = shake;
         view.pilotInput = &input.controls();
         view.forceLandingLights = landingLights;
