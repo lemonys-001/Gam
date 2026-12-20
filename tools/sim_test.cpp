@@ -289,6 +289,118 @@ int main() {
               fmt("calmWind=%.2f stormWind=%.2f (m/s mean)", calmSum / n, stormSum / n));
     }
 
+
+    // ---------- Hydraulics / electrical telemetry ----------
+    {
+        Aircraft ac(world);
+        ac.weather = weatherPreset("Clear");
+        ac.spawnColdDark(ap);
+        ControlInput in; in.parkingBrake = true;
+        A320Systems& s0 = ac.systems();
+        check("elec/cold-dark-dead", s0.dcVolts < 1 && s0.acVolts < 1 && s0.hydBlue < 0.05,
+              fmt("dc=%.0f ac=%.0f blue=%.2f", s0.dcVolts, s0.acVolts, s0.hydBlue));
+        s0.setBattery(1, true);
+        run(ac, in, 6);
+        check("elec/battery-only", s0.dcVolts > 18 && s0.dcVolts < 29 && s0.acVolts < 1,
+              fmt("dc=%.1f ac=%.0f", s0.dcVolts, s0.acVolts));
+        check("hyd/blue-pump-on-battery", s0.hydBlue > 0.7,
+              fmt("blue=%.2f green=%.2f yellow=%.2f", s0.hydBlue, s0.hydGreen, s0.hydYellow));
+        s0.startAPU();
+        run(ac, in, 10);
+        check("elec/apu-gen-ac", s0.apuGenOn && s0.acVolts > 100 && s0.dcVolts > 26,
+              fmt("apuN=%.0f ac=%.0f dc=%.0f", s0.apuN, s0.acVolts, s0.dcVolts));
+    }
+
+    // ---------- Fuel tank sequencing ----------
+    {
+        Aircraft ac(world);
+        ac.weather = weatherPreset("Clear");
+        ac.spawnColdDark(ap);
+        A320Systems& s0 = ac.systems();
+        s0.fuelKg = 19046;
+        double L, C, R;
+        s0.fuelTanks(L, C, R);
+        check("fuel/center-first-full", std::abs(L + C + R - 19046) < 1 && C > 1000,
+              fmt("L=%.0f C=%.0f R=%.0f", L, C, R));
+        s0.fuelKg = 10000;
+        s0.fuelTanks(L, C, R);
+        check("fuel/center-burned-first", C < 1 && std::abs(L - R) < 1 && L > 4500,
+              fmt("L=%.0f C=%.0f R=%.0f", L, C, R));
+        s0.fuelKg = 0;
+        s0.fuelTanks(L, C, R);
+        check("fuel/empty", L < 1 && C < 1 && R < 1, fmt("L=%.0f C=%.0f R=%.0f", L, C, R));
+    }
+
+    // ---------- Thrust reverser ----------
+    {
+        Aircraft ac(world);
+        ac.weather = weatherPreset("Clear");
+        ac.spawnTakeoff(ap);
+        ControlInput in;
+        in.parkingBrake = false;
+        in.gearDownCmd = true;
+        in.flapLever = 1;
+        in.throttle = 0.0;
+        run(ac, in, 3);  // settle at idle on the runway
+        in.reverser = true;
+        run(ac, in, 4);
+        A320Systems& s0 = ac.systems();
+        check("reverser/deploys-ground", s0.engines[0].reverser > 0.9 && s0.thrustN[0] < -500,
+              fmt("rev=%.2f thr=%.0fN", s0.engines[0].reverser, s0.thrustN[0]));
+        in.reverser = false;
+        run(ac, in, 3);
+        check("reverser/stows", s0.engines[0].reverser < 0.15 && s0.thrustN[0] > 0,
+              fmt("rev=%.2f thr=%.0fN", s0.engines[0].reverser, s0.thrustN[0]));
+    }
+
+    // ---------- FMS / MCDU ----------
+    {
+        Aircraft ac(world);
+        ac.weather = weatherPreset("Clear");
+        ac.spawnAirborne(ap, 3000, 85, 90, 12000, 0);
+        A320Systems& s0 = ac.systems();
+        s0.fms.scratch = "TIDOR";
+        bool okW = s0.fmsExec(world);
+        check("fms/route-entry", okW && s0.fms.route.size() == 1 && s0.fms.activeWpt == 0,
+              fmt("route=%zu active=%d", s0.fms.route.size(), s0.fms.activeWpt));
+        s0.fms.scratch = "FUEL 14500";
+        bool okF = s0.fmsExec(world);
+        check("fms/fuel-entry", okF && std::abs(s0.fms.initFuelKg - 14500) < 1,
+              fmt("init=%.0f", s0.fms.initFuelKg));
+        s0.fms.scratch = "FLAP2";
+        s0.fmsExec(world);
+        check("fms/perf-speeds", s0.fms.vrKt > s0.fms.v1Kt && s0.fms.v2Kt > s0.fms.vrKt &&
+                                  s0.fms.v1Kt > 90 && s0.fms.v2Kt < 220,
+              fmt("v1=%.0f vr=%.0f v2=%.0f", s0.fms.v1Kt, s0.fms.vrKt, s0.fms.v2Kt));
+        // Managed guidance: AP + HDG should turn toward TIDOR (NE of spawn).
+        s0.fms.scratch = "EXEC";
+        s0.fmsExec(world);
+        ControlInput in;
+        in.gearDownCmd = false;
+        in.flapLever = 0;
+        in.throttle = 0.55;
+        s0.ap.master = true;
+        s0.ap.hdgMode = true;
+        s0.ap.altHold = false;
+        s0.ap.vsMode = false;
+        auto bearingTo = [&]() {
+            const auto* w = world.findWaypoint("TIDOR");
+            double dx = w->pos.x - ac.model().state.pos.x;
+            double dz = w->pos.z - ac.model().state.pos.z;
+            double b = std::atan2(dx, -dz) * 180.0 / 3.14159265;
+            return std::fmod(b + 360.0, 360.0);
+        };
+        auto angErr = [&](double a, double b) {
+            double d = std::fmod(std::abs(a - b), 360.0);
+            return d > 180 ? 360 - d : d;
+        };
+        double err0 = angErr(ac.model().tm.headingDeg, bearingTo());
+        run(ac, in, 25);
+        double err1 = angErr(ac.model().tm.headingDeg, bearingTo());
+        check("fms/managed-turn", s0.fms.managedHdg && err1 < err0 - 8,
+              fmt("err %.0f -> %.0f deg, hdg=%.0f sel=%.0f", err0, err1, ac.model().tm.headingDeg, s0.ap.hdgSelDeg));
+    }
+
     std::printf("%s (%d failures)\n", g_fail == 0 ? "ALL TESTS PASSED" : "TESTS FAILED", g_fail);
     return g_fail == 0 ? 0 : 1;
 }

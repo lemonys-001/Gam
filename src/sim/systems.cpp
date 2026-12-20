@@ -27,6 +27,28 @@ void A320Systems::resetColdDark(double fuel) {
     fireWarning = false; masterWarning = false; stallWarning = false; gpwsPullUp = false;
     groundSpoilerLatch = 0;
     elecPowered = false; controlAuthority = 0.25;
+    dcVolts = acVolts = 0;
+    gen1On = gen2On = apuGenOn = false;
+    pumpGreenEng = pumpBlueElec = pumpYellowElec = false;
+    reverserCmd = false;
+    fmsReset();
+}
+
+void A320Systems::fuelTanks(double& L, double& C, double& R) const {
+    double total = std::max(0.0, fuelKg);
+    double wings = 2 * kWingTankCapKg;
+    if (total >= wings) {
+        L = R = kWingTankCapKg;
+        C = std::min(total - wings, kCtrTankCapKg);
+    } else {
+        C = 0;
+        L = R = total * 0.5;
+    }
+}
+
+void A320Systems::fmsReset() {
+    fms = FmsState{};
+    fmsComputePerf();
 }
 
 void A320Systems::resetReadyForTakeoff(double fuel, int flapConfig) {
@@ -114,11 +136,13 @@ void A320Systems::updateEngines(double dt, const Telemetry& tm, double rho) {
         double fuelOk = fuelKg > 1.0 ? 1.0 : 0.0;
         switch (e.mode) {
             case EngineState::Mode::Off:
+                e.reverser = approach(e.reverser, 0.0, dt / 1.4);
                 e.n1 = approach(e.n1, 0, dt * 8.0);
                 e.egt = approach(e.egt, 15, dt * 60);
                 e.thrustN = 0; e.fuelFlow = 0;
                 break;
             case EngineState::Mode::Failed:
+                e.reverser = approach(e.reverser, 0.0, dt / 1.4);
                 e.n1 = approach(e.n1, 0, dt * 22.0);
                 e.egt = approach(e.egt, 120, dt * 80);
                 e.thrustN = 0; e.fuelFlow = 0;
@@ -154,7 +178,13 @@ void A320Systems::updateEngines(double dt, const Telemetry& tm, double rho) {
                 frac = 0.032 * std::max(e.n1, 0.0) / spec_.idleN1;
             double lapse = std::max(0.45, 1.0 - 0.20 * tm.mach);
             e.thrustN = spec_.maxThrustPerEngine * frac * densF * lapse;
-            e.fuelFlow = 0.028 * (e.thrustN / 1000.0) + 0.02;
+            // Thrust reverser: deploys on the ground with the lever at idle,
+            // stows airborne or when the throttle is advanced past 35%.
+            bool revWant = reverserCmd && tm.onGround && throttleLever <= 0.35;
+            e.reverser = approach(e.reverser, revWant ? 1.0 : 0.0, dt / 1.4);
+            if (e.reverser > 0.01)
+                e.thrustN *= (1.0 - 1.9 * e.reverser);  // full reverse ~= -0.9 x forward
+            e.fuelFlow = 0.028 * (std::abs(e.thrustN) / 1000.0) + 0.02;
             fuelKg = std::max(0.0, fuelKg - e.fuelFlow * dt);
         }
         thrustN[i] = e.thrustN;
@@ -167,6 +197,7 @@ void A320Systems::updateActuators(double dt, const ControlInput& in, const Telem
     parkingBrake = in.parkingBrake;
     autobrakeArmed = in.autobrake;
     flapLever = std::max(0, std::min(4, in.flapLever));
+    reverserCmd = in.reverser;
     speedbrakeActual = approach(speedbrakeActual, clampd(in.speedbrake, 0, 1), dt * 0.7);
 
     double flapTarget = spec_.flapSurfaceDeg[flapLever];
@@ -177,7 +208,10 @@ void A320Systems::updateActuators(double dt, const ControlInput& in, const Telem
     gearLeverDown = in.gearDownCmd;
     if (!gearStuck && gearDamage < 0.99) {
         double target = gearLeverDown ? 1.0 : 0.0;
-        double rate = (target > gearPos ? 1.0 / 8.0 : 1.0 / 7.0);
+        // Gear actuation needs hydraulic pressure (GREEN/YELLOW): with no
+        // pressure the transit slows to a crawl (backup gravity extension).
+        double hydRate = std::max(hydGreen, hydYellow * 0.8);
+        double rate = (target > gearPos ? 1.0 / 8.0 : 1.0 / 7.0) * (hydRate > 0.25 ? 1.0 : 0.12);
         gearPos = approach(gearPos, target, dt * rate);
     }
     if (gearDamage >= 0.99) gearPos = std::max(gearPos, 0.85);
@@ -200,6 +234,14 @@ void A320Systems::update(double dt, const ControlInput& in, const Telemetry& tm,
     elecPowered = bat1 || bat2 || extPower || apuN > 60 || (engines[0].n1 > 55 && engines[0].running()) ||
                   (engines[1].n1 > 55 && engines[1].running());
     (void)engGen;
+    gen1On = engines[0].running() && engines[0].n1 > 55;
+    gen2On = engines[1].running() && engines[1].n1 > 55;
+    apuGenOn = apuN > 60;
+    {
+        bool acSrc = gen1On || gen2On || apuGenOn || extPower;
+        acVolts = acSrc ? 115.0 : 0.0;
+        dcVolts = acSrc ? 28.0 : ((bat1 || bat2) ? 24.0 : 0.0);
+    }
 
     // --- Hydraulics (first-order pressure build/decay) ---
     bool elecPump = elecPowered;
@@ -207,6 +249,9 @@ void A320Systems::update(double dt, const ControlInput& in, const Telemetry& tm,
     double blueTarget = !hydBlueFailed && (engines[1].running() || elecPump ||
                         (!engines[0].running() && !engines[1].running() && !tm.onGround && tm.aglM > 50)) ? 1.0 : 0.0;
     double yellowTarget = (engines[1].running() || elecPump) ? 0.9 : 0.0;
+    pumpGreenEng = engines[0].running();
+    pumpBlueElec = elecPump && !hydBlueFailed;
+    pumpYellowElec = elecPump;
     hydGreen = approach(hydGreen, greenTarget, dt * 0.5);
     hydBlue = approach(hydBlue, blueTarget, dt * 0.5);
     hydYellow = approach(hydYellow, yellowTarget, dt * 0.5);
@@ -234,6 +279,9 @@ void A320Systems::update(double dt, const ControlInput& in, const Telemetry& tm,
     rollCmd += clampd(-rollRate * 0.55, -0.5, 0.5) * sasAuthority;
     yawCmd += clampd(-yawRate * 2.6, -0.85, 0.85) * sasAuthority;
     yawCmd += clampd(tm.betaDeg * 0.015, -0.4, 0.4) * sasAuthority;
+
+    // --- FMS managed guidance (MCDU route -> AP heading) ---
+    fmsUpdate(st, world);
 
     // --- Autopilot ---
     ap.bankCmdDeg = 0;
@@ -434,6 +482,151 @@ void A320Systems::updateWarnings(const Telemetry& tm, const FlightState& st) {
     if (gearDamage > 0.05 && gearDamage < 0.99) ecam.push_back("GEAR DAMAGE");
     if (parked && !elecPowered) ecam.push_back("COLD & DARK");
     (void)st;
+}
+
+
+
+// ---------------------------------------------------------------------------
+// Flight management (MCDU): scratchpad entries, PERF V-speeds, route guidance
+// ---------------------------------------------------------------------------
+void A320Systems::fmsComputePerf() {
+    double W = std::max(20000.0, fms.zfwKg + fuelKg);
+    double clmax = 1.45 + spec_.flapCL[fms.perfFlap];
+    double rho = 1.19;  // sea-level-ish reference for KARI elevation
+    double vs = std::sqrt(2.0 * W * 9.81 / (rho * spec_.wingArea * clmax));  // m/s
+    double vsKt = vs * 1.94384;
+    fms.v1Kt = vsKt * 0.98;
+    fms.vrKt = vsKt * 1.05;
+    fms.v2Kt = std::max(vsKt * 1.13, fms.vrKt + 10.0);
+}
+
+bool A320Systems::fmsExec(const World& world) {
+    std::string sc = fms.scratch;
+    for (char& c : sc)
+        if (c >= 'a' && c <= 'z') c = char(c - 'a' + 'A');
+    // trim spaces
+    size_t b = sc.find_first_not_of(' ');
+    size_t e = sc.find_last_not_of(' ');
+    if (b == std::string::npos) { fms.scratchError = true; return false; }
+    sc = sc.substr(b, e - b + 1);
+    auto num = [](const std::string& t, double& v) {
+        try { size_t p = 0; v = std::stod(t, &p); return p == t.size() && std::isfinite(v); }
+        catch (...) { return false; }
+    };
+    auto fuelApply = [&](double v) {
+        fms.initFuelKg = v;
+        if (!engines[0].running() && !engines[1].running()) fuelKg = v;
+    };
+    bool ok = false;
+    double v = 0;
+    if (sc.rfind("FUEL", 0) == 0 && num(sc.substr(4), v) && v >= 0 && v <= 23860) { fuelApply(v); ok = true; }
+    else if (sc.rfind("ZFW", 0) == 0 && num(sc.substr(3), v) && v > 30000 && v < 90000) { fms.zfwKg = v; fmsComputePerf(); ok = true; }
+    else if (sc.rfind("FLAP", 0) == 0 && num(sc.substr(4), v)) { fms.perfFlap = (int)std::max(0.0, std::min(4.0, (double)std::lround(v))); fmsComputePerf(); ok = true; }
+    else if (sc.rfind("FLEX", 0) == 0 && num(sc.substr(4), v)) { fms.flexTemp = v; ok = true; }
+    else if (sc == "DEL") {
+        if (!fms.route.empty()) {
+            fms.route.pop_back();
+            if (fms.activeWpt >= (int)fms.route.size()) { fms.activeWpt = -1; fms.managedHdg = false; }
+            ok = true;
+        }
+    } else if (sc == "EXEC") {
+        if (fms.activeWpt >= 0 && !fms.route.empty()) { fms.managedHdg = true; ok = true; }
+    } else if (const World::WaypointDef* w = world.findWaypoint(sc)) {
+        fms.route.push_back(sc);
+        if (fms.activeWpt < 0) {
+            fms.activeWpt = 0;
+            fms.activeWptPos = w->pos;
+        }
+        ok = true;
+    } else if (fms.page == FmsState::Page::Init && num(sc, v) && v >= 0 && v <= 23860) { fuelApply(v); ok = true; }
+    if (ok) { fms.scratch.clear(); fms.scratchError = false; }
+    else fms.scratchError = true;
+    return ok;
+}
+
+void A320Systems::fmsUpdate(const FlightState& st, const World& world) {
+    if (fms.route.empty() || fms.activeWpt < 0 || fms.activeWpt >= (int)fms.route.size()) return;
+    auto refreshActive = [&]() {
+        if (fms.activeWpt >= 0 && fms.activeWpt < (int)fms.route.size()) {
+            if (const World::WaypointDef* w = world.findWaypoint(fms.route[fms.activeWpt]))
+                fms.activeWptPos = w->pos;
+        }
+    };
+    refreshActive();
+    double dx = fms.activeWptPos.x - st.pos.x;
+    double dz = fms.activeWptPos.z - st.pos.z;
+    double dist = std::hypot(dx, dz);
+    if (dist < 2500.0) {  // waypoint capture: advance to next leg
+        fms.activeWpt++;
+        if (fms.activeWpt >= (int)fms.route.size()) {
+            fms.activeWpt = -1;
+            fms.managedHdg = false;
+            return;
+        }
+        refreshActive();
+        dx = fms.activeWptPos.x - st.pos.x;
+        dz = fms.activeWptPos.z - st.pos.z;
+    }
+    if (fms.managedHdg && ap.master && ap.hdgMode && !ap.appMode && elecPowered) {
+        double brg = std::atan2(dx, -dz) * 180.0 / kPi;
+        ap.hdgSelDeg = std::fmod(brg + 360.0, 360.0);
+    }
+}
+
+std::vector<std::pair<std::string, std::string>> A320Systems::mcduLines(const Telemetry& tm) const {
+    char buf[64];
+    std::vector<std::pair<std::string, std::string>> rows;
+    double gw = fms.zfwKg + fuelKg;
+    switch (fms.page) {
+        case FmsState::Page::Ident:
+            rows = {{"FMS", "ARI-1.0 NAVDATA"}, {"ACFT", "A320NEO"}, {"ENG", "CFM LEAP-1A"},
+                    {"GW", ""}};
+            std::snprintf(buf, sizeof(buf), "%.0f KG", gw);
+            rows[3].second = buf;
+            break;
+        case FmsState::Page::Init:
+            std::snprintf(buf, sizeof(buf), "%.0f KG", fms.zfwKg);
+            rows.push_back({"ZFW", buf});
+            std::snprintf(buf, sizeof(buf), "%.0f KG", fuelKg);
+            rows.push_back({"FOB", buf});
+            if (fms.initFuelKg >= 0) { std::snprintf(buf, sizeof(buf), "%.0f KG", fms.initFuelKg); rows.push_back({"FUEL>", buf}); }
+            std::snprintf(buf, sizeof(buf), "%.0f KG", gw);
+            rows.push_back({"GW", buf});
+            rows.push_back({"ENTRY", "FUEL<kg> / bare number"});
+            break;
+        case FmsState::Page::Perf:
+            std::snprintf(buf, sizeof(buf), "CONF %d", fms.perfFlap);
+            rows.push_back({"TAKEOFF FLAP", buf});
+            std::snprintf(buf, sizeof(buf), "%.0f C", fms.flexTemp);
+            rows.push_back({"FLEX TEMP", buf});
+            std::snprintf(buf, sizeof(buf), "%.0f KT", fms.v1Kt);
+            rows.push_back({"V1", buf});
+            std::snprintf(buf, sizeof(buf), "%.0f KT", fms.vrKt);
+            rows.push_back({"VR", buf});
+            std::snprintf(buf, sizeof(buf), "%.0f KT", fms.v2Kt);
+            rows.push_back({"V2", buf});
+            break;
+        case FmsState::Page::FPln:
+            if (fms.route.empty()) rows.push_back({"NO ROUTE", "type waypoint + EXEC"});
+            for (size_t i = 0; i < fms.route.size(); i++) {
+                std::string label = ((int)i == fms.activeWpt ? "> " : "  ") + fms.route[i];
+                std::string val = ((int)i == fms.activeWpt ? (fms.managedHdg ? "ACTIVE" : "STBY") : "");
+                rows.push_back({label, val});
+            }
+            break;
+        case FmsState::Page::Nav: {
+            std::snprintf(buf, sizeof(buf), "%.0f KT", tm.groundSpeedMs * 1.94384);
+            rows.push_back({"GS", buf});
+            std::snprintf(buf, sizeof(buf), "%.0f", tm.headingDeg);
+            rows.push_back({"HDG", buf});
+            std::snprintf(buf, sizeof(buf), "%.2f", tm.mach);
+            rows.push_back({"MACH", buf});
+            if (fms.activeWpt >= 0) {}
+            rows.push_back({"A/WPT", fms.activeWpt >= 0 ? fms.route[fms.activeWpt] : "--"});
+            break;
+        }
+    }
+    return rows;
 }
 
 }  // namespace arifs

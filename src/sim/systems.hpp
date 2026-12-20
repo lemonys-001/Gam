@@ -5,6 +5,8 @@
 #pragma once
 #include "airframe.hpp"
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace arifs {
 
@@ -18,6 +20,7 @@ struct EngineState {
     double startT = 0;    // s since start initiated
     double fuelFlow = 0;  // kg/s
     double thrustN = 0;   // current thrust output (filled by systems)
+    double reverser = 0;  // 0 stowed .. 1 fully deployed
     bool running() const { return mode == Mode::Running; }
 };
 
@@ -53,8 +56,11 @@ public:
     // --- hydraulics (normalized pressure 0..1) ---
     double hydGreen = 0, hydYellow = 0, hydBlue = 0;
 
-    // --- fuel ---
+    // --- fuel (total is canonical; 3-tank split derives from it) ---
     double fuelKg = 10000;
+    static constexpr double kWingTankCapKg = 8800, kCtrTankCapKg = 6260;
+    // A320-style sequencing: center tank burns first, then both wings.
+    void fuelTanks(double& L, double& C, double& R) const;
 
     // --- actuation state ---
     int flapLever = 0;
@@ -69,6 +75,12 @@ public:
 
     bool elecPowered = false;
     double controlAuthority = 0;  // 0..1 surface effectiveness
+
+    // --- electrical / hydraulic telemetry (ECAM pages) ---
+    double dcVolts = 0, acVolts = 0;
+    bool gen1On = false, gen2On = false, apuGenOn = false;
+    bool pumpGreenEng = false, pumpBlueElec = false, pumpYellowElec = false;
+    bool reverserCmd = false;
 
     ApState ap;
     bool athActive = false;
@@ -89,6 +101,28 @@ public:
 
     SurfaceCmd surfaces;
     std::array<double, 2> thrustN{0, 0};
+
+    // --- Flight management system (MCDU) ---
+    struct FmsState {
+        enum class Page { Ident, Init, FPln, Perf, Nav };
+        Page page = Page::Ident;
+        std::string scratch;
+        bool scratchError = false;
+        double zfwKg = 58500;      // entered zero-fuel weight
+        double initFuelKg = -1;    // entered fuel (applied on ground, engines off)
+        int perfFlap = 1;
+        double flexTemp = 0;
+        double v1Kt = 0, vrKt = 0, v2Kt = 0;
+        std::vector<std::string> route;   // F-PLN waypoint ids
+        int activeWpt = -1;               // index being steered to (-1 = none)
+        Vec3 activeWptPos{0, 0, 0};
+        bool managedHdg = false;          // EXEC: AP steers to active waypoint
+    };
+    FmsState fms;
+    void fmsReset();
+    bool fmsExec(const World& world);     // validate + apply scratchpad entry
+    void fmsComputePerf();                // V-speeds from weight/config
+    std::vector<std::pair<std::string, std::string>> mcduLines(const Telemetry& tm) const;
 
     void resetColdDark(double fuel);
     void resetReadyForTakeoff(double fuel, int flapConfig);
@@ -123,6 +157,7 @@ private:
     double athIntegrator = 0;
     double groundSpoilerLatch = 0;
     double gpwsTimer = 0;
+    void fmsUpdate(const FlightState& st, const World& world);
     void updateEngines(double dt, const Telemetry& tm, double rho);
     void updateActuators(double dt, const ControlInput& in, const Telemetry& tm);
     void updateWarnings(const Telemetry& tm, const FlightState& st);

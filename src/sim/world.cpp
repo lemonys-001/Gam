@@ -153,4 +153,24 @@ Vec3 WeatherSim::update(double dt, const WeatherState& w) {
     return w.windMps + gust_;
 }
 
+
+const std::vector<World::WaypointDef>& World::waypoints() const {
+    static const std::vector<WaypointDef> wps = {
+        {"KARI", {0, 18, 0}},
+        {"KBLU", {-9000, 64, -11000}},
+        {"TIDOR", {18000, 3048, -12000}},
+        {"NAVEX", {-20000, 3200, 6000}},
+        {"SANDI", {6000, 2743, 16000}},
+        {"PORLO", {-12000, 3353, -22000}},
+        {"ESTAB", {24000, 3658, 8000}},
+    };
+    return wps;
+}
+
+const World::WaypointDef* World::findWaypoint(const std::string& id) const {
+    for (const auto& w : waypoints())
+        if (id == w.id) return &w;
+    return nullptr;
+}
+
 }  // namespace arifs

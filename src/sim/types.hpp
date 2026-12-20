@@ -22,6 +22,7 @@ struct ControlInput {
     bool gearDownCmd = true;
     bool parkingBrake = false;
     bool autobrake = false;   // MED autobrake armed
+    bool reverser = false;    // thrust reverser commanded (effective on ground only)
 };
 
 // Surface commands produced by the aircraft systems (FBW) for the flight model.
