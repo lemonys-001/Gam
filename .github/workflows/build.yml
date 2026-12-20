@@ -19,9 +19,57 @@ jobs:
       - name: Install Inno Setup
         shell: pwsh
         run: choco install innosetup -y --no-progress
-      - name: Configure, build, test, package
+      - name: Configure
         shell: pwsh
-        run: ./packaging/windows/build-installer.ps1
+        run: |
+          cmake -S . -B build\windows -A x64 -DCMAKE_BUILD_TYPE=Release *>&1 | Tee-Object -FilePath configure.log
+          if ($LASTEXITCODE -ne 0) {
+            Get-Content configure.log -Tail 60 | ForEach-Object { Write-Output "::error::CFG: $_" }
+            exit 1
+          }
+      - name: Build
+        shell: pwsh
+        run: |
+          cmake --build build\windows --config Release -j *>&1 | Tee-Object -FilePath build.log
+          if ($LASTEXITCODE -ne 0) {
+            Select-String -Path build.log -Pattern 'error C|error:' | Select-Object -First 40 | ForEach-Object { Write-Output "::error::BUILD: $($_.Line)" }
+            Get-Content build.log -Tail 25 | ForEach-Object { Write-Output "::error::BUILD-TAIL: $_" }
+            exit 1
+          }
+      - name: Test
+        shell: pwsh
+        run: |
+          & build\windows\Release\ariFS-simtest.exe *>&1 | Tee-Object -FilePath test.log
+          if ($LASTEXITCODE -ne 0) {
+            Get-Content test.log -Tail 40 | ForEach-Object { Write-Output "::error::TEST: $_" }
+            exit 1
+          }
+      - name: Package installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $isccPath = $null
+          $cmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+          if ($cmd) { $isccPath = $cmd.Source }
+          if (-not $isccPath) {
+            $cand = @("$env:ProgramFiles\Inno Setup 6\ISCC.exe", "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ChocolateyInstall\bin\ISCC.exe") | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+            if ($cand) { $isccPath = $cand }
+          }
+          if (-not $isccPath) { Write-Output "::error::ISCC.exe not found"; exit 1 }
+          & $isccPath packaging\windows\ariFS.iss *>&1 | Tee-Object -FilePath innosetup.log
+          if ($LASTEXITCODE -ne 0) {
+            Get-Content innosetup.log -Tail 40 | ForEach-Object { Write-Output "::error::INNO: $_" }
+            exit 1
+          }
+          if (-not (Test-Path dist\ariFS-Setup.exe)) { Write-Output "::error::dist\ariFS-Setup.exe missing after Inno Setup"; exit 1 }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-logs
+          path: |
+            configure.log
+            build.log
+            test.log
+          if-no-files-found: ignore
       - uses: actions/upload-artifact@v4
         with:
           name: ariFS-Setup.exe
@@ -49,17 +97,46 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libx11-dev libgl1-mesa-dev libasound2-dev libpulse-dev ninja-build
-      - name: Configure and build
+          sudo apt-get install -y \
+            libx11-dev libxcursor-dev libxext-dev libxinerama-dev libxrandr-dev libxi-dev \
+            libgl1-mesa-dev libegl1-mesa-dev libwayland-dev wayland-protocols \
+            libasound2-dev libpulse-dev libdbus-1-dev libudev-dev ninja-build
+      - name: Configure
         run: |
-          cmake -S . -B build/linux -DCMAKE_BUILD_TYPE=Release -G Ninja
-          cmake --build build/linux -j"$(nproc)"
-          ./build/linux/ariFS-simtest
+          set +e
+          cmake -S . -B build/linux -DCMAKE_BUILD_TYPE=Release -G Ninja > configure.log 2>&1
+          rc=$?
+          if [ $rc -ne 0 ]; then
+            grep -iE "error|not found|could not|missing" configure.log | head -40 | while IFS= read -r l; do echo "::error::CFG: $l"; done
+            tail -30 configure.log
+            exit 1
+          fi
+      - name: Build
+        run: |
+          set +e
+          cmake --build build/linux -j"$(nproc)" > build.log 2>&1
+          rc=$?
+          if [ $rc -ne 0 ]; then
+            grep -E "error:|Error" build.log | head -40 | while IFS= read -r l; do echo "::error::BUILD: $l"; done
+            tail -30 build.log
+            exit 1
+          fi
+      - name: Test
+        run: ./build/linux/ariFS-simtest
       - name: Package
         run: |
           mkdir -p dist/ariFS-linux
-          cp build/linux/ariFS build/linux/libSDL3.so* dist/ariFS-linux/ 2>/dev/null || cp build/linux/ariFS dist/ariFS-linux/
+          cp build/linux/ariFS dist/ariFS-linux/
+          cp build/linux/libSDL3.so* dist/ariFS-linux/ 2>/dev/null || true
           tar -czf dist/ariFS-linux.tar.gz -C dist ariFS-linux
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-logs
+          path: |
+            configure.log
+            build.log
+          if-no-files-found: ignore
       - uses: actions/upload-artifact@v4
         with:
           name: ariFS-linux.tar.gz
@@ -81,11 +158,27 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-      - name: Install SDK components
+      - name: Install Android SDK
         run: |
-          sdkmanager "platforms;android-34" "build-tools;34.0.0" "ndk;26.1.10909125" "cmake;3.22.1"
+          set +e
+          export ANDROID_HOME="$HOME/android-sdk"
+          mkdir -p "$ANDROID_HOME/cmdline-tools"
+          curl -fsSL -o /tmp/cmdtools.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip || { echo "::error::SDK: cmdline-tools download failed"; exit 1; }
+          unzip -q /tmp/cmdtools.zip -d /tmp/cmdtools || { echo "::error::SDK: cmdline-tools unzip failed"; exit 1; }
+          mv /tmp/cmdtools/cmdline-tools "$ANDROID_HOME/cmdline-tools/latest"
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
+          yes | sdkmanager --licenses > /tmp/sdk.log 2>&1
+          sdkmanager "platforms;android-34" "build-tools;34.0.0" "platform-tools" "ndk;26.1.10909125" "cmake;3.22.1" >> /tmp/sdk.log 2>&1
+          rc=$?
+          if [ $rc -ne 0 ]; then
+            grep -iE "error|failed|exception" /tmp/sdk.log | head -30 | while IFS= read -r l; do echo "::error::SDK: $l"; done
+            tail -30 /tmp/sdk.log
+            exit 1
+          fi
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "$ANDROID_HOME/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+        shell: bash
       - name: Decode release keystore (optional)
         if: env.ARIFS_KEYSTORE != ''
         shell: bash
@@ -94,11 +187,19 @@ jobs:
           echo "ARIFS_KEYSTORE=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
       - name: Build APK
         working-directory: packaging/android
+        shell: bash
         run: |
+          set +e
           if [ -n "${{ secrets.ARIFS_KEYSTORE }}" ]; then
-            ./gradlew assembleRelease
+            ./gradlew assembleRelease > gradle.log 2>&1
           else
-            ./gradlew assembleDebug
+            ./gradlew assembleDebug > gradle.log 2>&1
+          fi
+          rc=$?
+          if [ $rc -ne 0 ]; then
+            grep -iE "error:|FAILURE|What went wrong|Could not|failed" gradle.log | head -40 | while IFS= read -r l; do echo "::error::GRADLE: $l"; done
+            tail -60 gradle.log
+            exit 1
           fi
       - name: Collect APK
         run: |
@@ -108,6 +209,12 @@ jobs:
           else
             cp packaging/android/app/build/outputs/apk/debug/app-debug.apk dist/ariFS.apk
           fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-logs
+          path: packaging/android/gradle.log
+          if-no-files-found: ignore
       - uses: actions/upload-artifact@v4
         with:
           name: ariFS.apk
