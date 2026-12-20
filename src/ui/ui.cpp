@@ -233,7 +233,7 @@ void UI::drawMenu(const UiFrameData& d, UiActionsOut& out) {
     canvas_.drawText((int)tx, (int)(H - 52 * S_),
                      "Last session: " + settings.lastAirportIcao + " · " + weatherDisplayName(settings.lastWeatherId) + " · " + todString(settings.timeOfDay),
                      15 * S_, kTextDim, false, 0);
-    canvas_.drawText((int)tx, (int)(H - 26 * S_), "ariFS v1.0 — native C++20 · SDL3 · OpenGL · fully offline", 13 * S_, C(110, 124, 140), false, 0);
+    canvas_.drawText((int)tx, (int)(H - 26 * S_), "ariFS v1.1 — native C++20 · SDL3 · OpenGL · fully offline", 13 * S_, C(110, 124, 140), false, 0);
 
     // aircraft info card bottom-right
     float cw = 400 * S_, ch = 128 * S_;
