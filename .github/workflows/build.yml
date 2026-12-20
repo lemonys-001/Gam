@@ -32,7 +32,7 @@ jobs:
         run: |
           cmake --build build\windows --config Release -j *>&1 | Tee-Object -FilePath build.log
           if ($LASTEXITCODE -ne 0) {
-            Select-String -Path build.log -Pattern 'error C|error:' | Select-Object -First 40 | ForEach-Object { Write-Output "::error::BUILD: $($_.Line)" }
+            Select-String -Path build.log -Pattern 'error|unresolved|LNK|MSB' | Select-Object -First 40 | ForEach-Object { Write-Output "::error::BUILD: $($_.Line)" }
             Get-Content build.log -Tail 25 | ForEach-Object { Write-Output "::error::BUILD-TAIL: $_" }
             exit 1
           }
@@ -196,6 +196,15 @@ jobs:
             ./gradlew assembleDebug > gradle.log 2>&1
           fi
           rc=$?
+          if [ $rc -ne 0 ]; then
+            echo "First Gradle attempt failed; retrying once (transient repo/network issues are common)..."
+            if [ -n "${{ secrets.ARIFS_KEYSTORE }}" ]; then
+              ./gradlew assembleRelease >> gradle.log 2>&1
+            else
+              ./gradlew assembleDebug >> gradle.log 2>&1
+            fi
+            rc=$?
+          fi
           if [ $rc -ne 0 ]; then
             grep -E "error:" gradle.log | head -40 | while IFS= read -r l; do echo "::error::COMPILE: $l"; done
             sed -n '/What went wrong/,/^$/p' gradle.log | head -80 | while IFS= read -r l; do echo "::error::GRADLE: $l"; done

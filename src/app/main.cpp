@@ -464,4 +464,14 @@ static int arifsMain(int /*argc*/, char** /*argv*/) {
 extern "C" int SDL_main(int argc, char** argv) { return arifsMain(argc, argv); }
 #else
 int main(int argc, char** argv) { return arifsMain(argc, argv); }
+
+#ifdef _WIN32
+// The WIN32 executable subsystem expects WinMain; SDL3 no longer ships an
+// SDL3main library, so forward to our entry point (argc/argv are unused).
+#  include <windows.h>
+extern "C" int WINAPI WinMain(HINSTANCE /*hInstance*/, HINSTANCE /*hPrevInstance*/,
+                              LPSTR /*lpCmdLine*/, int /*nShowCmd*/) {
+    return arifsMain(0, nullptr);
+}
+#endif
 #endif
