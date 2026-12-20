@@ -233,7 +233,7 @@ void UI::drawMenu(const UiFrameData& d, UiActionsOut& out) {
     canvas_.drawText((int)tx, (int)(H - 52 * S_),
                      "Last session: " + settings.lastAirportIcao + " · " + weatherDisplayName(settings.lastWeatherId) + " · " + todString(settings.timeOfDay),
                      15 * S_, kTextDim, false, 0);
-    canvas_.drawText((int)tx, (int)(H - 26 * S_), "ariFS v1.0 — native C++20 · SDL3 · OpenGL · fully offline", 13 * S_, C(110, 124, 140), false, 0);
+    canvas_.drawText((int)tx, (int)(H - 26 * S_), "ariFS v1.1 — native C++20 · SDL3 · OpenGL · fully offline", 13 * S_, C(110, 124, 140), false, 0);
 
     // aircraft info card bottom-right
     float cw = 400 * S_, ch = 128 * S_;
@@ -340,7 +340,7 @@ void UI::drawSettings(const UiFrameData& d, UiActionsOut& out) {
     float W = (float)winW_, H = (float)winH_;
     canvas_.fillRect(0, 0, (int)W, (int)H, C(6, 9, 13, 170));
     float pw = std::min(820 * S_, W - 60 * S_);
-    float ph = 620 * S_;
+    float ph = 716 * S_;
     float px = (W - pw) / 2, py = std::max(18 * S_, (H - ph) / 2);
     panel(px, py, pw, ph, kPanelFill, kPanelBorder);
     canvas_.drawText((int)(px + 30 * S_), (int)(py + 44 * S_), "SETTINGS", 28 * S_, kTextWhite, true, 0);
@@ -351,7 +351,15 @@ void UI::drawSettings(const UiFrameData& d, UiActionsOut& out) {
     };
     rowTitle("GRAPHICS PRESET");
     float segsW = pw - 250 * S_;
+#ifdef ARIFS_GLES
+    {
+        int seg = std::max(0, std::min(2, settings.graphicsPreset - 5));
+        segmented(px + 30 * S_, y, segsW, 44 * S_, {"Performance", "Balanced", "High"}, seg);
+        settings.graphicsPreset = 5 + seg;
+    }
+#else
     segmented(px + 30 * S_, y, segsW, 44 * S_, {"Performance", "Low", "Medium", "High", "Ultra"}, settings.graphicsPreset);
+#endif
     if (button(px + 30 * S_ + segsW + 14 * S_, y, 190 * S_, 44 * S_, "AUTO-DETECT")) out.autoPreset = true;
     y += 62 * S_;
     rowTitle("VOLUME");
@@ -377,6 +385,15 @@ void UI::drawSettings(const UiFrameData& d, UiActionsOut& out) {
     y += 44 * S_;
     toggleWidget(px + 30 * S_, y, pw - 60 * S_, "Gyro tilt assist (mobile devices)", settings.gyroControl);
     y += 58 * S_;
+    rowTitle("TOUCH CONTROLS OPACITY");
+    settings.touchOpacity = slider("top", px + 30 * S_, y, pw - 160 * S_, settings.touchOpacity, 0.3, 1.0);
+    {
+        char buf[16]; std::snprintf(buf, sizeof(buf), "%.0f%%", settings.touchOpacity * 100);
+        canvas_.drawText((int)(px + pw - 120 * S_), (int)(y + 20 * S_), buf, 17 * S_, kTextWhite, true, 0);
+    }
+    y += 58 * S_;
+    if (button(px + 30 * S_, y, 340 * S_, 40 * S_, "RESET TOUCH LAYOUT")) settings.touchBtnOffsets.clear();
+    y += 54 * S_;
     canvas_.drawText((int)(px + 30 * S_), (int)(y), "Changes apply immediately and are saved automatically.", 14 * S_, kTextDim, false, 0);
     if (button(px + pw - 190 * S_, py + ph - 68 * S_, 160 * S_, 46 * S_, "BACK")) screen_ = settingsBack_;
 }
@@ -473,7 +490,15 @@ void UI::drawFlightHud(const UiFrameData& d, UiActionsOut& out) {
         x += textW(buf, 14 * S_, true) + 28 * S_;
     }
     if (sys.surfaces.parkingBrake) { chip(x, y, "PARK BK", C(255, 90, 80), true); x += textW("PARK BK", 14 * S_, true) + 28 * S_; }
-    if (d.landingLights) { chip(x, y, "LDG LT", C(255, 230, 150), true); }
+    if (d.landingLights) { chip(x, y, "LDG LT", C(255, 230, 150), true); x += textW("LDG LT", 14 * S_, true) + 28 * S_; }
+    if (sys.engines[0].reverser > 0.1 || sys.engines[1].reverser > 0.1) {
+        chip(x, y, "REV", kAmber, true);
+        x += textW("REV", 14 * S_, true) + 28 * S_;
+    }
+    if (sys.fms.managedHdg && sys.fms.activeWpt >= 0 && sys.fms.activeWpt < (int)sys.fms.route.size()) {
+        std::string navLabel = "NAV " + sys.fms.route[sys.fms.activeWpt];
+        chip(x, y, navLabel, kMagenta, true);
+    }
     // warnings (top-left under chips)
     {
         float wy = y + 36 * S_;
@@ -501,7 +526,15 @@ void UI::drawFlightHud(const UiFrameData& d, UiActionsOut& out) {
         canvas_.drawText((int)(W - 16 * S_), (int)(62 * S_), clk + "  " + wxname, 15 * S_, kTextDim, false, 2);
     }
     // camera hint top-center
-    canvas_.drawText((int)(W / 2), (int)(30 * S_), d.cameraMode == 1 ? "COCKPIT — Shift+C seat · V camera" : "CHASE CAM — V cockpit · drag right mouse to look", 13 * S_, C(140, 155, 170, 200), false, 1);
+    {
+        static const char* camNames[10] = {"CHASE CAM", "COCKPIT — CAPTAIN", "COCKPIT — FIRST OFFICER",
+                                           "OVERHEAD PANEL", "CENTER PEDESTAL", "MAIN PANEL",
+                                           "EXT FRONT", "EXT REAR", "LEFT WING", "RIGHT WING"};
+        int cm = std::max(0, std::min(9, d.cameraMode));
+        canvas_.drawText((int)(W / 2), (int)(30 * S_),
+                         std::string(camNames[cm]) + " — V camera · drag to look · double-tap resets view",
+                         13 * S_, C(140, 155, 170, 200), false, 1);
+    }
     // bottom-left flight data
     {
         struct Cell { const char* label; std::string value; };
@@ -573,6 +606,17 @@ void UI::drawTouchControls(const UiFrameData& d, UiActionsOut& out) {
     if (!showTouch) { input_->touchThrottleActive = false; return; }
     float W = (float)winW_, H = (float)winH_;
     float offX = (float)settings.touchOffsetX * S_, offY = (float)settings.touchOffsetY * S_;
+    float top_ = (float)std::max(0.3, std::min(1.0, settings.touchOpacity));
+    auto TC = [&](int r, int g, int b, int a) { return C(r, g, b, (int)(a * top_)); };
+    // --- layout edit toggle (top-right chip)
+    {
+        float ex = W - 206 * S_ + offX, ey = 52 * S_ + offY;
+        if (button(ex, ey, 190 * S_, 40 * S_, layoutEdit_ ? "LAYOUT: ON" : "LAYOUT"))
+            layoutEdit_ = !layoutEdit_;
+        if (layoutEdit_)
+            canvas_.drawText((int)(W / 2), (int)(56 * S_), "Drag the buttons to reposition them — tap LAYOUT when done",
+                             14 * S_, kAccent, true, 1);
+    }
     // --- virtual joystick (bottom-left)
     {
         float bx = 170 * S_ + offX, by = H - 190 * S_ + offY;
@@ -602,9 +646,9 @@ void UI::drawTouchControls(const UiFrameData& d, UiActionsOut& out) {
             }
         }
         if (joyFinger_ < 0) { input_->touchRoll = 0; input_->touchPitch = 0; }
-        canvas_.drawCircle((int)bx, (int)by, (int)baseR, C(20, 30, 42, 150), true);
-        canvas_.drawCircle((int)bx, (int)by, (int)baseR, C(110, 170, 220, 220), false, 2);
-        canvas_.drawCircle((int)(bx + dx), (int)(by + dy), (int)(34 * S_), C(120, 190, 255, 230), true);
+        canvas_.drawCircle((int)bx, (int)by, (int)baseR, TC(20, 30, 42, 150), true);
+        canvas_.drawCircle((int)bx, (int)by, (int)baseR, TC(110, 170, 220, 220), false, 2);
+        canvas_.drawCircle((int)(bx + dx), (int)(by + dy), (int)(34 * S_), TC(120, 190, 255, 230), true);
         canvas_.drawText((int)bx, (int)(by + baseR + 18 * S_), "STICK", 12 * S_, kTextDim, true, 1);
     }
     // --- throttle slider (right vertical)
@@ -630,10 +674,10 @@ void UI::drawTouchControls(const UiFrameData& d, UiActionsOut& out) {
         }
         float tv = input_->touchThrottleActive ? (float)input_->touchThrottle : (float)d.throttle;
         float ky = ty + th * (1.0f - tv);
-        canvas_.fillRect((int)tx, (int)ty, (int)(tx + twd), (int)(ty + th), C(20, 30, 42, 180));
-        canvas_.fillRect((int)tx, (int)ky, (int)(tx + twd), (int)(ty + th), C(30, 110, 180, 200));
-        canvas_.rectOutline((int)tx, (int)ty, (int)(tx + twd), (int)(ty + th), C(110, 170, 220), 2);
-        canvas_.fillRect((int)(tx - 6 * S_), (int)(ky - 5 * S_), (int)(tx + twd + 6 * S_), (int)(ky + 5 * S_), C(230, 240, 248));
+        canvas_.fillRect((int)tx, (int)ty, (int)(tx + twd), (int)(ty + th), TC(20, 30, 42, 180));
+        canvas_.fillRect((int)tx, (int)ky, (int)(tx + twd), (int)(ty + th), TC(30, 110, 180, 200));
+        canvas_.rectOutline((int)tx, (int)ty, (int)(tx + twd), (int)(ty + th), TC(110, 170, 220, 255), 2);
+        canvas_.fillRect((int)(tx - 6 * S_), (int)(ky - 5 * S_), (int)(tx + twd + 6 * S_), (int)(ky + 5 * S_), TC(230, 240, 248, 255));
         char buf[16];
         std::snprintf(buf, sizeof(buf), "THR %.0f%%", input_->touchThrottle * 100);
         canvas_.drawText((int)(tx + twd / 2), (int)(ty - 10 * S_), buf, 13 * S_, kTextWhite, true, 1);
@@ -641,8 +685,8 @@ void UI::drawTouchControls(const UiFrameData& d, UiActionsOut& out) {
     // --- rudder slider (bottom right-center)
     {
         float rx = W - 430 * S_ + offX, ry = H - 84 * S_ + offY, rw = 250 * S_, rh = 34 * S_;
-        canvas_.fillRect((int)(rx + rw / 2 - 2 * S_), (int)(ry), (int)(rx + rw / 2 + 2 * S_), (int)(ry + rh), C(110, 170, 220, 180));
-        canvas_.fillRect((int)rx, (int)(ry + rh / 2 - 3 * S_), (int)(rx + rw), (int)(ry + rh / 2 + 3 * S_), C(20, 30, 42, 180));
+        canvas_.fillRect((int)(rx + rw / 2 - 2 * S_), (int)(ry), (int)(rx + rw / 2 + 2 * S_), (int)(ry + rh), TC(110, 170, 220, 180));
+        canvas_.fillRect((int)rx, (int)(ry + rh / 2 - 3 * S_), (int)(rx + rw), (int)(ry + rh / 2 + 3 * S_), TC(20, 30, 42, 180));
         if (rudFinger_ < 0) {
             for (int i = 0; i < 8; i++) {
                 if (fingerDownEdge(i)) {
@@ -663,24 +707,58 @@ void UI::drawTouchControls(const UiFrameData& d, UiActionsOut& out) {
         }
         if (rudFinger_ < 0) input_->touchYaw = 0;
         float kx = rx + rw * (0.5f + rv * 0.5f);
-        canvas_.drawCircle((int)kx, (int)(ry + rh / 2), (int)(15 * S_), C(120, 190, 255, 230), true);
+        canvas_.drawCircle((int)kx, (int)(ry + rh / 2), (int)(15 * S_), TC(120, 190, 255, 230), true);
         canvas_.drawText((int)(rx + rw / 2), (int)(ry + rh + 18 * S_), "RUDDER", 12 * S_, kTextDim, true, 1);
     }
     // --- action buttons (right column above throttle)
     {
         float bx = W - 250 * S_ + offX, bw = 160 * S_, bh = 46 * S_, gap = 10 * S_;
-        float by = H - 470 * S_ - 6 * (bh + gap) + offY;
+        float by = H - 470 * S_ - 8 * (bh + gap) + offY;
         if (by < 60 * S_) by = 60 * S_;
         auto tbtn = [&](const char* label, UiAction a, bool heldIsBrake = false) {
-            bool pressedNow = button(bx, by, bw, bh, label);
-            if (pressedNow) input_->raiseEdge(a);
+            float ox = 0, oy = 0;
+            auto ito = settings.touchBtnOffsets.find(label);
+            if (ito != settings.touchBtnOffsets.end()) {
+                ox = (float)ito->second.first * S_;
+                oy = (float)ito->second.second * S_;
+            }
+            float bx2 = bx + ox, by2 = by + oy;
+            if (layoutEdit_ && input_) {
+                if (editFinger_ < 0) {
+                    for (int i = 0; i < 8; i++) {
+                        auto& f = input_->fingers[i];
+                        float fx = f.x * winW_, fy = f.y * winH_;
+                        if (f.down && fingerDownEdge(i) && insideRect(fx, fy, bx2, by2, bw, bh)) {
+                            editFinger_ = i; editLabel_ = label;
+                            editGrabDX_ = fx - bx2; editGrabDY_ = fy - by2;
+                        }
+                    }
+                    if (editFinger_ < 0 && input_->mouseDown &&
+                        insideRect(input_->mouseX, input_->mouseY, bx2, by2, bw, bh)) {
+                        editFinger_ = 100; editLabel_ = label;
+                        editGrabDX_ = input_->mouseX - bx2; editGrabDY_ = input_->mouseY - by2;
+                    }
+                }
+                if (editLabel_ == label) {
+                    if (editFinger_ >= 0 && editFinger_ < 8 && input_->fingers[editFinger_].down) {
+                        auto& f = input_->fingers[editFinger_];
+                        settings.touchBtnOffsets[label] = {(f.x * winW_ - editGrabDX_ - bx) / S_,
+                                                           (f.y * winH_ - editGrabDY_ - by) / S_};
+                    } else if (editFinger_ == 100 && input_->mouseDown) {
+                        settings.touchBtnOffsets[label] = {(input_->mouseX - editGrabDX_ - bx) / S_,
+                                                           (input_->mouseY - editGrabDY_ - by) / S_};
+                    }
+                }
+            }
+            bool pressedNow = button(bx2, by2, bw, bh, label);
+            if (pressedNow && !layoutEdit_) input_->raiseEdge(a);
             if (heldIsBrake) {
                 // level: any finger held inside the button rect
                 for (int i = 0; i < 8; i++) {
                     auto& f = input_->fingers[i];
-                    if (f.down && insideRect(f.x * winW_, f.y * winH_, bx, by, bw, bh)) input_->touchBrake = true;
+                    if (f.down && insideRect(f.x * winW_, f.y * winH_, bx2, by2, bw, bh)) input_->touchBrake = true;
                 }
-                if (input_->mouseDown && insideRect(input_->mouseX, input_->mouseY, bx, by, bw, bh)) input_->touchBrake = true;
+                if (input_->mouseDown && insideRect(input_->mouseX, input_->mouseY, bx2, by2, bw, bh)) input_->touchBrake = true;
             }
             by += bh + gap;
         };
@@ -688,10 +766,80 @@ void UI::drawTouchControls(const UiFrameData& d, UiActionsOut& out) {
         tbtn("FLAP +", UiAction::FlapDown);
         tbtn("FLAP −", UiAction::FlapUp);
         tbtn("BRAKE", UiAction::Autobrake, true);
+        tbtn("REV", UiAction::ReverserToggle);
         tbtn("AUTOPILOT", UiAction::APMaster);
+        tbtn("MCDU", UiAction::McduToggle);
         tbtn("CAMERA", UiAction::CameraNext);
         tbtn("❚❚ MENU", UiAction::Pause);
+        if (editFinger_ >= 0 && editFinger_ < 8 && !input_->fingers[editFinger_].down) editFinger_ = -1;
+        if (editFinger_ == 100 && !input_->mouseDown) editFinger_ = -1;
     }
+}
+
+// Interactive MCDU overlay: live flight-management pages fed by the sim
+// (INIT fuel/ZFW, PERF V-speeds, F-PLN route entry, NAV data). Keypad edits
+// the scratchpad; EXEC validates/applies through A320Systems::fmsExec.
+void UI::drawMcdu(const UiFrameData& d, UiActionsOut& out) {
+    if (!d.sys || !d.tm) return;
+    const A320Systems& sys = *d.sys;
+    float W = (float)winW_, H = (float)winH_;
+    canvas_.fillRect(0, 0, (int)W, (int)H, C(4, 6, 10, 150));
+    float pw = std::min(680 * S_, W - 36 * S_);
+    float ph = std::min(640 * S_, H - 24 * S_);
+    float px = (W - pw) / 2, py = (H - ph) / 2;
+    panel(px, py, pw, ph, C(10, 20, 14, 248), C(90, 200, 140));
+    const char* titles[5] = {"IDENT", "INIT", "F-PLN", "PERF", "NAV"};
+    int pg = std::max(0, std::min(4, (int)sys.fms.page));
+    canvas_.drawText((int)(px + 20 * S_), (int)(py + 36 * S_), std::string("MCDU — ") + titles[pg],
+                     22 * S_, C(120, 255, 170), true, 0);
+    if (button(px + pw - 124 * S_, py + 12 * S_, 104 * S_, 38 * S_, "CLOSE")) out.closeMcdu = true;
+    canvas_.drawLine((int)(px + 14 * S_), (int)(py + 50 * S_), (int)(px + pw - 14 * S_), (int)(py + 50 * S_),
+                     C(70, 130, 95), 1);
+    // current page data (from live sim state)
+    auto rows = sys.mcduLines(*d.tm);
+    float ly = py + 78 * S_;
+    for (auto& r : rows) {
+        if (ly > py + 216 * S_) break;
+        canvas_.drawText((int)(px + 20 * S_), (int)ly, r.first, 17 * S_, kTextWhite, true, 0);
+        if (!r.second.empty())
+            canvas_.drawText((int)(px + pw - 20 * S_), (int)ly, r.second, 17 * S_, C(120, 255, 170), true, 2);
+        ly += 28 * S_;
+    }
+    canvas_.drawText((int)(px + 20 * S_), (int)(py + 228 * S_),
+                     "Enter: FUEL14500 · ZFW58500 · FLAP2 · FLEX45 · waypoint id · bare fuel number (INIT)",
+                     12 * S_, C(140, 180, 150), false, 0);
+    // scratchpad
+    float sy = py + 262 * S_;
+    canvas_.rectOutline((int)(px + 16 * S_), (int)(sy - 28 * S_), (int)(px + pw - 16 * S_), (int)(sy + 12 * S_),
+                        C(90, 200, 140), 2);
+    std::string scr = sys.fms.scratch.empty() ? std::string(" ") : sys.fms.scratch;
+    canvas_.drawText((int)(px + 24 * S_), (int)(sy - 6 * S_), scr, 22 * S_,
+                     sys.fms.scratchError ? C(255, 90, 80) : C(255, 230, 150), true, 0);
+    // page keys
+    float ky = sy + 26 * S_;
+    const char* pgLabels[5] = {"IDENT", "INIT", "F-PLN", "PERF", "NAV"};
+    float kw = (pw - 32 * S_ - 4 * 10 * S_) / 5.0f;
+    for (int i = 0; i < 5; i++) {
+        if (button(px + 16 * S_ + i * (kw + 10 * S_), ky, kw, 40 * S_, pgLabels[i]))
+            out.mcduPage = i;
+    }
+    // alphanumeric keypad
+    ky += 50 * S_;
+    const char* rowsKeys[5] = {"12345678", "90ABCDEF", "GHIJKLMN", "OPQRSTUV", "WXYZ.-+/"};
+    float kw2 = (pw - 32 * S_ - 7 * 8 * S_) / 8.0f;
+    for (int r = 0; r < 5; r++) {
+        for (int c = 0; c < 8; c++) {
+            char ch = rowsKeys[r][c];
+            if (button(px + 16 * S_ + c * (kw2 + 8 * S_), ky, kw2, 38 * S_, std::string(1, ch)))
+                out.mcduInput.push_back(ch);
+        }
+        ky += 46 * S_;
+    }
+    // action row
+    float aw = (pw - 32 * S_ - 2 * 10 * S_) / 3.0f;
+    if (button(px + 16 * S_, ky, aw, 42 * S_, "EXEC")) out.mcduExec = true;
+    if (button(px + 16 * S_ + aw + 10 * S_, ky, aw, 42 * S_, "DEL")) out.mcduDel = true;
+    if (button(px + 16 * S_ + 2 * (aw + 10 * S_), ky, aw, 42 * S_, "CLR")) out.mcduClr = true;
 }
 
 void UI::drawPause(const UiFrameData& d, UiActionsOut& out) {
@@ -779,6 +927,10 @@ UiActionsOut UI::frame(const UiFrameData& d, Renderer& renderer) {
             if (d.inFlight) drawTouchControls(d, out);
             break;
         case UiScreen::Pause: drawPause(d, out); break;
+        case UiScreen::Mcdu:
+            drawFlightHud(d, out);
+            drawMcdu(d, out);
+            break;
     }
     if (screen_ != UiScreen::Pause) pauseTod_ = -1;
     canvas_.uploadTex();
@@ -789,6 +941,8 @@ UiActionsOut UI::frame(const UiFrameData& d, Renderer& renderer) {
     if (settings.volume != before.volume || settings.sensitivity != before.sensitivity ||
         settings.deadzone != before.deadzone || settings.invertY != before.invertY ||
         settings.touchControls != before.touchControls || settings.gyroControl != before.gyroControl ||
+        settings.touchOpacity != before.touchOpacity ||
+        settings.touchBtnOffsets != before.touchBtnOffsets ||
         settings.graphicsPreset != before.graphicsPreset) {
         settingsDirty_ = true;
     }

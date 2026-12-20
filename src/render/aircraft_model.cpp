@@ -126,6 +126,20 @@ Geom vertSurface(double z0, double z1, double c0, double c1, double yC = 0.0) {
     return loftGeom(rings, true, true);
 }
 
+// Transform a point by a Mat4 (column-major, translation in m[12..14]).
+static Vec3 xformPoint(const Mat4& m, const Vec3& p) {
+    return {m.m[0] * p.x + m.m[4] * p.y + m.m[8] * p.z + m.m[12],
+            m.m[1] * p.x + m.m[5] * p.y + m.m[9] * p.z + m.m[13],
+            m.m[2] * p.x + m.m[6] * p.y + m.m[10] * p.z + m.m[14]};
+}
+// Overhead-panel local point for a painted-canvas coordinate (the overhead
+// canvas is 1024x512 mapped onto the 1.5 x 1.4 m panel face, +z face out).
+static Vec3 overheadLocalPoint(double cx, double cy, double z) {
+    double lx = (cx / 1024.0 - 0.5) * 1.5;
+    double ly = (0.5 - cy / 512.0) * 1.4;
+    return {(float)lx, (float)ly, (float)z};
+}
+
 Mat4 basisMat(const Vec3& ex, const Vec3& ey, const Vec3& ez, const Vec3& pos) {
     Mat4 m;
     m.m[0] = (float)ex.x; m.m[1] = (float)ex.y; m.m[2] = (float)ex.z; m.m[3] = 0;
@@ -178,6 +192,7 @@ void Renderer::buildAircraft() {
     P.ecamUTex.init(512, 384);
     P.ecamLTex.init(512, 384);
     P.overheadTex.init(1024, 512);
+    P.mcduTex.init(512, 384);
 
     // --- fuselage loft
     {
@@ -583,6 +598,81 @@ void Renderer::buildAircraft() {
         leverMat.baseColor = {0.18, 0.18, 0.20}; leverMat.metallic = 0.6f; leverMat.roughness = 0.4f; leverMat.castShadow = false;
         P.throttleLeverL = uploadGeom(buildLever(), leverMat, "thrL");
         P.throttleLeverR = uploadGeom(buildLever(), leverMat, "thrR");
+        // ---- interactive cockpit controls (3D knobs/levers tied to hotspots)
+        Material toggleMat;
+        toggleMat.baseColor = {0.24, 0.25, 0.27}; toggleMat.roughness = 0.45f;
+        toggleMat.metallic = 0.45f; toggleMat.castShadow = false;
+        auto buildToggleKnob = [&]() {
+            Geom s1 = transformed(cylZGeom(0.028f, 0.05f, 10), Mat4::translation(0, 0, 0.025f));
+            Geom h1 = transformed(cylZGeom(0.05f, 0.045f, 12), Mat4::translation(0, 0, 0.06f));
+            Geom p1 = transformed(boxGeom(0.018f, 0.055f, 0.02f), Mat4::translation(0, 0.032f, 0.085f));
+            return merged({s1, h1, p1});
+        };
+        Geom knobGeomShared = buildToggleKnob();
+        P.knobBat1 = uploadGeom(knobGeomShared, toggleMat, "knobBat1");
+        P.knobBat2 = uploadGeom(knobGeomShared, toggleMat, "knobBat2");
+        P.knobExt = uploadGeom(knobGeomShared, toggleMat, "knobExt");
+        P.knobApu = uploadGeom(knobGeomShared, toggleMat, "knobApu");
+        P.knobEng1 = uploadGeom(knobGeomShared, toggleMat, "knobEng1");
+        P.knobEng2 = uploadGeom(knobGeomShared, toggleMat, "knobEng2");
+        P.knobLand = uploadGeom(knobGeomShared, toggleMat, "knobLand");
+        // pedestal levers (same pivot geometry as throttle levers)
+        P.leverGear = uploadGeom(buildLever(), leverMat, "leverGear");
+        P.leverFlap = uploadGeom(buildLever(), leverMat, "leverFlap");
+        P.leverSpdBrk = uploadGeom(buildLever(), leverMat, "leverSpdBrk");
+        // FCU knobs on the glareshield strip (panel-local x=-0.16 face)
+        auto buildFcuKnob = [&]() {
+            Geom body = cylinderXGeom(0.038f, 0.045f, 0.05f, 12);
+            Geom notch = transformed(boxGeom(0.055f, 0.02f, 0.02f), Mat4::translation(0, 0.037f, 0));
+            return merged({body, notch});
+        };
+        Geom fcuGeomShared = buildFcuKnob();
+        P.fcuKnobS = uploadGeom(fcuGeomShared, toggleMat, "fcuS");
+        P.fcuKnobH = uploadGeom(fcuGeomShared, toggleMat, "fcuH");
+        P.fcuKnobA = uploadGeom(fcuGeomShared, toggleMat, "fcuA");
+        // MCDU on the right pedestal (screen facing up/aft toward pilots)
+        Mat4 mcduMat4 = Mat4::translation(14.62f, 0.30f, -0.27f) * Mat4::axisAngle({0, 1, 0}, -0.5) *
+                        basisMat({0, 1, 0}, {1, 0, 0}, {0, 0, -1}, {0, 0, 0});
+        {
+            Geom mb = transformed(boxGeom(0.27f, 0.31f, 0.055f), mcduMat4);
+            Material mm;
+            mm.baseColor = {0.10, 0.11, 0.10}; mm.roughness = 0.6f; mm.castShadow = false;
+            P.mcduBody = uploadGeom(mb, mm, "mcduBody");
+            Geom q = quadGeom(0.23f, 0.19f);
+            Geom qw = transformed(q, mcduMat4 * Mat4::translation(0, 0, 0.029f));
+            Material sm;
+            sm.tex = 0; sm.useTex = true; sm.baseColor = {0, 0, 0};
+            sm.emissive = {1, 1, 1}; sm.emissiveStrength = 1.25f; sm.emissiveFromTex = true;
+            sm.roughness = 0.35f; sm.castShadow = false;
+            P.mcduScreen = uploadGeom(qw, sm, "mcduScreen");
+        }
+        // Hotspot table (aircraft-local): positions derived from the same
+        // transforms as the meshes above, so raycast targets match visuals.
+        {
+            Mat4 ohMat = Mat4::translation(15.78f, 0, -1.66f) * Mat4::axisAngle({0, 1, 0}, 0.85);
+            auto ohAt = [&](double cx, double cy, double z) {
+                return xformPoint(ohMat, overheadLocalPoint(cx, cy, z));
+            };
+            auto addHs = [&](CockpitHotspotId id, const Vec3& c, float r, bool drag) {
+                hotspots_.push_back({id, c, r, drag});
+            };
+            addHs(CockpitHotspotId::Bat1, ohAt(110, 130, 0.13), 0.16f, false);
+            addHs(CockpitHotspotId::Bat2, ohAt(210, 130, 0.13), 0.16f, false);
+            addHs(CockpitHotspotId::ExtPwr, ohAt(330, 130, 0.13), 0.16f, false);
+            addHs(CockpitHotspotId::Apu, ohAt(460, 130, 0.13), 0.16f, false);
+            addHs(CockpitHotspotId::LandLights, ohAt(590, 270, 0.13), 0.16f, false);
+            addHs(CockpitHotspotId::Eng1, ohAt(780, 130, 0.13), 0.17f, false);
+            addHs(CockpitHotspotId::Eng2, ohAt(910, 130, 0.13), 0.17f, false);
+            addHs(CockpitHotspotId::Throttle, {15.35f, 0, -0.32f}, 0.32f, true);
+            addHs(CockpitHotspotId::GearLever, {15.15f, -0.20f, -0.30f}, 0.18f, false);
+            addHs(CockpitHotspotId::FlapLever, {15.05f, 0.22f, -0.30f}, 0.18f, false);
+            addHs(CockpitHotspotId::SpeedbrakeLever, {15.55f, -0.20f, -0.30f}, 0.18f, false);
+            addHs(CockpitHotspotId::FcuSpd, xformPoint(panelMat4, {-0.18f, -0.28f, -0.52f}), 0.14f, true);
+            addHs(CockpitHotspotId::FcuHdg, xformPoint(panelMat4, {-0.18f, -0.02f, -0.52f}), 0.14f, true);
+            addHs(CockpitHotspotId::FcuAlt, xformPoint(panelMat4, {-0.18f, 0.26f, -0.52f}), 0.14f, true);
+            addHs(CockpitHotspotId::EcamlPage, xformPoint(panelMat4, {-0.16f, 0.0f, 0.30f}), 0.18f, false);
+            addHs(CockpitHotspotId::Mcdu, xformPoint(mcduMat4, {0, 0, 0.10f}), 0.21f, false);
+        }
         // windshield glass (partial loft over upper-front fuselage)
         {
             Geom g;
@@ -781,6 +871,50 @@ void Renderer::collectAircraftItems(const SceneView& v, const Mat4& acMat) {
         addPart(&P.throttleLeverL, acMat * Mat4::translation(15.35f, -0.14f, -0.18f) * Mat4::axisAngle(Y, ang));
         addPart(&P.throttleLeverR, acMat * Mat4::translation(15.35f, 0.14f, -0.18f) * Mat4::axisAngle(Y, ang));
     }
+    // MCDU body/screen (geometry baked in aircraft space)
+    if (P.mcduScreen.mat.tex == 0 && P.mcduTex.tex != 0) {
+        P.mcduScreen.mat.tex = P.mcduTex.tex;
+        P.mcduScreen.mat.useTex = true;
+        P.mcduScreen.mat.emissiveFromTex = true;
+    }
+    addPart(&P.mcduBody, acMat);
+    addPart(&P.mcduScreen, acMat);
+    // Interactive controls (only visible from inside the cockpit)
+    if (v.cockpitView) {
+        Mat4 ohMatC = Mat4::translation(15.78f, 0, -1.66f) * Mat4::axisAngle({0, 1, 0}, 0.85);
+        auto knobMat = [&](double cx, double cy, double ang) {
+            Vec3 lp = overheadLocalPoint(cx, cy, 0.045);
+            return acMat * ohMatC * Mat4::translation(lp.x, lp.y, lp.z) * Mat4::axisAngle({0, 0, 1}, ang);
+        };
+        auto togAng = [](bool on) { return on ? -0.5 : 0.5; };
+        addPart(&P.knobBat1, knobMat(110, 130, togAng(sys.bat1)));
+        addPart(&P.knobBat2, knobMat(210, 130, togAng(sys.bat2)));
+        addPart(&P.knobExt, knobMat(330, 130, togAng(sys.extPower)));
+        addPart(&P.knobApu, knobMat(460, 130, togAng(sys.apuN > 3.0 || sys.apuRunning)));
+        addPart(&P.knobLand, knobMat(590, 270, togAng(v.forceLandingLights)));
+        auto engAng = [](const EngineState& e) {
+            return e.mode == EngineState::Mode::Running ? -0.5
+                 : (e.mode == EngineState::Mode::Starting ? 0.0 : 0.5);
+        };
+        addPart(&P.knobEng1, knobMat(780, 130, engAng(sys.engines[0])));
+        addPart(&P.knobEng2, knobMat(910, 130, engAng(sys.engines[1])));
+        // Pedestal levers follow command state
+        addPart(&P.leverGear, acMat * Mat4::translation(15.15f, -0.20f, -0.22f) *
+                                  Mat4::axisAngle(Y, sys.gearLeverDown ? 0.45 : -0.45));
+        addPart(&P.leverFlap, acMat * Mat4::translation(15.05f, 0.22f, -0.22f) *
+                                  Mat4::axisAngle(Y, -0.5 + (sys.flapAngleDeg / 32.0) * 1.0));
+        addPart(&P.leverSpdBrk, acMat * Mat4::translation(15.55f, -0.20f, -0.22f) *
+                                     Mat4::axisAngle(Y, (0.5 - sys.speedbrakeActual) * 0.9));
+        // FCU knobs reflect the selected values
+        Mat4 panelMat4c = Mat4::translation(16.35f, 0, -0.92f) * Mat4::axisAngle({0, 1, 0}, -0.32);
+        auto fcuMat = [&](float py, double ang) {
+            return acMat * panelMat4c * Mat4::translation(-0.16f, py, -0.52f) *
+                   Mat4::axisAngle({1, 0, 0}, ang);
+        };
+        addPart(&P.fcuKnobS, fcuMat(-0.28f, (sys.ap.spdSelKt - 250.0) / 150.0 * 2.0));
+        addPart(&P.fcuKnobH, fcuMat(-0.02f, sys.ap.hdgSelDeg / 360.0 * 6.28318));
+        addPart(&P.fcuKnobA, fcuMat(0.26f, (sys.ap.altSelFt - 5000.0) / 20000.0 * 4.0));
+    }
     updateCockpitDisplays(v);
 }
 
@@ -957,6 +1091,40 @@ void paintND(Canvas& c, const Telemetry& tm, const A320Systems& sys, const World
         int x = cx + (int)std::lround(std::sin(a) * 162), y = cy - (int)std::lround(std::cos(a) * 162);
         c.drawText(x, y + 6, card[i], 18, C4(235, 240, 245), true, 1);
     }
+    // FMS route (magenta) when programmed, else nearest-airport bearing line
+    auto projWpt = [&](const Vec3& wp, int& px, int& py) {
+        Vec3 rel = wp - pos;
+        double distM = std::hypot(rel.x, rel.z);
+        double brg = std::atan2(rel.x, -rel.z) * kRad2Deg;
+        double th = (brg - tm.headingDeg) * kDeg2Rad;
+        double len = std::min(distM * pxPerM, 205.0);
+        px = cx + (int)std::lround(std::sin(th) * len);
+        py = cy - (int)std::lround(std::cos(th) * len);
+    };
+    if (!sys.fms.route.empty()) {
+        int prevx = cx, prevy = cy;
+        for (size_t i = 0; i < sys.fms.route.size(); i++) {
+            const World::WaypointDef* w = world.findWaypoint(sys.fms.route[i]);
+            if (!w) continue;
+            int x, y;
+            projWpt(w->pos, x, y);
+            bool active = (int)i == sys.fms.activeWpt;
+            uint32_t col = active ? C4(250, 90, 220) : C4(150, 60, 150);
+            c.drawLine(prevx, prevy, x, y, col, 2);
+            c.drawLine(x, y - 7, x + 7, y, col, 2);
+            c.drawLine(x + 7, y, x, y + 7, col, 2);
+            c.drawLine(x, y + 7, x - 7, y, col, 2);
+            c.drawLine(x - 7, y, x, y - 7, col, 2);
+            if (active) {
+                double dnm = std::hypot(w->pos.x - pos.x, w->pos.z - pos.z) / 1852.0;
+                char buf[48];
+                std::snprintf(buf, sizeof(buf), "%s %d", sys.fms.route[i].c_str(), (int)std::lround(dnm));
+                c.drawText(x, y - 14, buf, 15, col, true, 1);
+            }
+            prevx = x;
+            prevy = y;
+        }
+    } else {
     // nearest airport route line
     const AirportDef* dest = nullptr;
     double bestD = 1e18;
@@ -995,6 +1163,7 @@ void paintND(Canvas& c, const Telemetry& tm, const A320Systems& sys, const World
             c.drawLine(dxp - 7, dyp, dxp + 7, dyp, C4(120, 230, 255), 3);
             c.drawLine(dxp, dyp - 7, dxp, dyp + 7, C4(120, 230, 255), 3);
         }
+    }
     }
     // aircraft symbol
     c.fillRect(cx - 3, cy - 12, cx + 4, cy + 2, C4(250, 215, 30));
@@ -1062,23 +1231,102 @@ void paintECAMU(Canvas& c, const A320Systems& sys) {
 
 void paintECAML(Canvas& c, const A320Systems& sys) {
     c.clear(C4(9, 13, 24));
-    c.drawText(18, 30, "FUEL", 22, C4(120, 220, 255), true, 0);
-    double total = sys.fuelKg;
-    double frac = total / 25863.0;
-    double fL = std::max(0.0, std::min(1.0, frac * (total > 17000 ? 1.0 : 1.12)));
-    double fC = std::max(0.0, std::min(1.0, total > 17000 ? std::min(1.0, (total - 17000) / 8263.0) : frac * 0.55));
-    double fR = fL;
-    struct Tank { int x; double f; double cap; const char* nm; };
-    Tank tanks[3] = {{36, fL, 8800, "L"}, {191, fC, 8263, "CTR"}, {346, fR, 8800, "R"}};
+    int page = sys.ecamLowerPage;                       // 0 FUEL 1 ELEC 2 HYD 3 GEAR
+    if (sys.gearPos > 0.02 && sys.gearPos < 0.98) page = 3;  // auto GEAR page in transit
+    char buf[96];
+    auto title = [&](const char* t) { c.drawText(18, 30, t, 22, C4(120, 220, 255), true, 0); };
+    auto row = [&](int y, const char* label, const char* val, uint32_t col) {
+        c.drawText(18, y, label, 17, C4(200, 208, 216), true, 0);
+        c.drawText(494, y, val, 17, col, true, 2);
+    };
+    const uint32_t GREEN = C4(90, 230, 130), AMBER = C4(255, 176, 0), GREY = C4(140, 150, 160);
+    if (page == 1) {
+        // ---- ELEC page: live bus telemetry from the systems model
+        title("ELEC");
+        double batV = (sys.bat1 || sys.bat2) ? (sys.acVolts > 0 ? 28.0 : 24.0) : 0.0;
+        std::snprintf(buf, sizeof(buf), "%s %s", sys.bat1 ? "ON" : "OFF", sys.bat1 ? "24V" : "--");
+        row(76, "BAT 1", buf, sys.bat1 ? GREEN : GREY);
+        std::snprintf(buf, sizeof(buf), "%s %s", sys.bat2 ? "ON" : "OFF", sys.bat2 ? "24V" : "--");
+        row(102, "BAT 2", buf, sys.bat2 ? GREEN : GREY);
+        row(128, "EXT PWR", sys.extPower ? "ON 115V" : "OFF", sys.extPower ? GREEN : GREY);
+        row(154, "APU GEN", sys.apuGenOn ? "ON 115V" : "OFF", sys.apuGenOn ? GREEN : GREY);
+        row(180, "GEN 1", sys.gen1On ? "ON" : "OFF", sys.gen1On ? GREEN : GREY);
+        row(206, "GEN 2", sys.gen2On ? "ON" : "OFF", sys.gen2On ? GREEN : GREY);
+        std::snprintf(buf, sizeof(buf), "%.0f V DC", sys.dcVolts);
+        row(252, "DC BUS", buf, sys.dcVolts > 1 ? GREEN : C4(255, 90, 80));
+        std::snprintf(buf, sizeof(buf), "%.0f V AC", sys.acVolts);
+        row(278, "AC BUS", buf, sys.acVolts > 1 ? GREEN : C4(255, 90, 80));
+        if (batV > 0 && sys.acVolts == 0) row(304, "BAT DISCHG", "BAT ONLY", AMBER);
+        c.drawText(18, 356, "TAP ECAM TO CHANGE PAGE", 13, GREY, false, 0);
+        return;
+    }
+    if (page == 2) {
+        // ---- HYD page: pressures + pump status
+        title("HYD");
+        struct HydRow { const char* nm; double v; bool pump; const char* pumpLabel; };
+        HydRow rows[3] = {
+            {"GREEN", sys.hydGreen, sys.pumpGreenEng, "ENG1 PUMP"},
+            {"BLUE", sys.hydBlue, sys.pumpBlueElec, "ELEC PUMP"},
+            {"YELLOW", sys.hydYellow, sys.pumpYellowElec, "ELEC PUMP"}};
+        int hy = 66;
+        for (auto& h : rows) {
+            c.drawText(18, hy + 6, h.nm, 17, C4(200, 208, 216), true, 0);
+            c.rectOutline(110, hy - 14, 370, hy + 4, C4(120, 140, 160), 1);
+            uint32_t col = h.v > 0.6 ? GREEN : (h.v > 0.25 ? AMBER : C4(255, 90, 80));
+            if (h.v > 0.01) c.fillRect(111, hy - 13, 111 + (int)std::lround(h.v * 258.0), hy + 3, col);
+            std::snprintf(buf, sizeof(buf), "%.0f PSI", h.v * 3000.0);
+            c.drawText(494, hy + 6, buf, 16, col, true, 2);
+            std::snprintf(buf, sizeof(buf), "%s %s", h.pumpLabel, h.pump ? "ON" : "OFF");
+            c.drawText(110, hy + 24, buf, 13, h.pump ? GREEN : GREY, false, 0);
+            hy += 58;
+        }
+        if (sys.hydBlueFailed) c.drawText(18, hy + 8, "BLUE SYSTEM FAILED", 16, C4(255, 90, 80), true, 0);
+        c.drawText(18, 356, "TAP ECAM TO CHANGE PAGE", 13, GREY, false, 0);
+        return;
+    }
+    if (page == 3) {
+        // ---- GEAR/FLAP page
+        title("GEAR");
+        struct GearRow { const char* nm; };
+        const char* gnm[3] = {"NOSE", "MAIN L", "MAIN R"};
+        int hy = 70;
+        for (int i = 0; i < 3; i++) {
+            c.drawText(18, hy + 5, gnm[i], 16, C4(200, 208, 216), true, 0);
+            c.rectOutline(110, hy - 12, 350, hy + 6, C4(120, 140, 160), 1);
+            const char* st = sys.gearPos > 0.98 ? "DN" : (sys.gearPos < 0.02 ? "UP" : "TRANSIT");
+            uint32_t col = sys.gearPos > 0.98 ? GREEN : (sys.gearPos < 0.02 ? C4(150, 200, 240) : AMBER);
+            if (sys.gearPos > 0.01)
+                c.fillRect(111, hy - 11, 111 + (int)std::lround(sys.gearPos * 238.0), hy + 5, col);
+            c.drawText(494, hy + 5, st, 15, col, true, 2);
+            hy += 34;
+        }
+        std::snprintf(buf, sizeof(buf), "CONF %d  %.0f DEG", sys.flapConfigActual(), sys.flapAngleDeg);
+        row(196, "FLAPS", buf, C4(150, 240, 190));
+        std::snprintf(buf, sizeof(buf), "%.0f %%", sys.speedbrakeActual * 100);
+        row(226, "SPD BRK", buf, sys.speedbrakeActual > 0.02 ? AMBER : C4(150, 240, 190));
+        row(256, "AUTOBRK", sys.autobrakeArmed ? "ARMED" : "OFF", sys.autobrakeArmed ? GREEN : GREY);
+        row(286, "PARK BRK", sys.parkingBrake ? "ON" : "OFF", sys.parkingBrake ? AMBER : GREEN);
+        std::snprintf(buf, sizeof(buf), "GW %.0f KG", sys.fms.zfwKg + sys.fuelKg);
+        row(316, "WEIGHT", buf, C4(235, 240, 245));
+        c.drawText(18, 356, "TAP ECAM TO CHANGE PAGE", 13, GREY, false, 0);
+        return;
+    }
+    // ---- FUEL page (default): real tank split from the systems model
+    title("FUEL");
+    double tL, tC, tR;
+    sys.fuelTanks(tL, tC, tR);
+    struct Tank { int x; double kg; double cap; const char* nm; };
+    Tank tanks[3] = {{36, tL, A320Systems::kWingTankCapKg, "L"},
+                     {191, tC, A320Systems::kCtrTankCapKg, "CTR"},
+                     {346, tR, A320Systems::kWingTankCapKg, "R"}};
     for (auto& t : tanks) {
+        double f = t.cap > 0 ? t.kg / t.cap : 0.0;
         c.rectOutline(t.x, 84, t.x + 130, 146, C4(150, 200, 240), 2);
-        int fh = (int)std::lround(t.f * 56.0);
-        c.fillRect(t.x + 3, 146 - fh, t.x + 127, 143, C4(50, 140, 200));
-        char buf[48];
-        std::snprintf(buf, sizeof(buf), "%s %.0f", t.nm, t.f * t.cap);
+        int fh = (int)std::lround(std::max(0.0, std::min(1.0, f)) * 56.0);
+        if (fh > 0) c.fillRect(t.x + 3, 146 - fh, t.x + 127, 143, C4(50, 140, 200));
+        std::snprintf(buf, sizeof(buf), "%s %.0f", t.nm, t.kg);
         c.drawText(t.x + 65, 168, buf, 15, C4(150, 200, 240), false, 1);
     }
-    // feed lines to engines
     c.drawLine(101, 146, 120, 196, C4(120, 160, 200), 2);
     c.drawLine(411, 146, 392, 196, C4(120, 160, 200), 2);
     c.drawLine(256, 146, 256, 180, C4(120, 160, 200), 2);
@@ -1086,38 +1334,36 @@ void paintECAML(Canvas& c, const A320Systems& sys) {
     c.rectOutline(342, 196, 442, 230, C4(150, 200, 240), 2);
     c.drawText(120, 218, "ENG 1", 16, C4(150, 200, 240), true, 1);
     c.drawText(392, 218, "ENG 2", 16, C4(150, 200, 240), true, 1);
-    // hydraulics bars
-    c.drawText(18, 266, "HYDRAULICS", 16, C4(120, 220, 255), true, 0);
-    struct Hyd { const char* nm; double v; };
-    Hyd hyds[3] = {{"G", sys.hydGreen}, {"B", sys.hydBlue}, {"Y", sys.hydYellow}};
-    int hy = 276;
-    for (auto& h : hyds) {
-        c.drawText(18, hy + 13, h.nm, 15, C4(200, 208, 216), true, 0);
-        c.rectOutline(40, hy, 240, hy + 13, C4(120, 140, 160), 1);
-        uint32_t col = h.v > 0.6 ? C4(60, 220, 90) : (h.v > 0.25 ? C4(255, 176, 0) : C4(255, 90, 80));
-        c.fillRect(41, hy + 1, 41 + (int)std::lround(std::max(0.0, std::min(1.0, h.v)) * 198.0), hy + 12, col);
-        hy += 20;
-    }
-    // electrics status
-    {
-        char buf[128];
-        std::snprintf(buf, sizeof(buf), "BAT1 %s  BAT2 %s  EXT %s  APU %s",
-                      sys.bat1 ? "ON" : "OFF", sys.bat2 ? "ON" : "OFF",
-                      sys.extPower ? "ON" : "OFF", sys.apuRunning ? "RUN" : "OFF");
-        c.drawText(18, 356, buf, 15, (sys.bat1 || sys.bat2 || sys.extPower || sys.apuRunning) ? C4(150, 240, 190) : C4(140, 150, 160), false, 0);
-    }
-    double tow = 42600.0 + total + 12000.0;
-    char buf[64];
-    std::snprintf(buf, sizeof(buf), "TOW %.0f", tow);
-    c.drawText(494, 300, buf, 16, C4(235, 240, 245), true, 2);
-    std::snprintf(buf, sizeof(buf), "FOB %.0f KG", total);
+    std::snprintf(buf, sizeof(buf), "FOB %.0f KG", sys.fuelKg);
     c.drawText(494, 322, buf, 15, C4(120, 220, 255), false, 2);
-    // warnings bottom
-    int yy = 344;
-    // (already used 356 for electrics; put warnings at top-right area instead if present)
-    yy = 58;
+    int yy = 58;
     for (size_t i = 0; i < sys.ecam.size() && yy < 84; i++, yy += 16)
         c.drawText(494, yy, sys.ecam[i], 13, ecamLineColor(sys.ecam[i]), false, 2);
+}
+
+void paintMcdu(Canvas& c, const Telemetry& tm, const A320Systems& sys) {
+    c.clear(C4(5, 15, 9));
+    c.fillRect(6, 6, c.w - 12, c.h - 12, C4(9, 26, 15));
+    c.rectOutline(6, 6, c.w - 7, c.h - 7, C4(70, 110, 80), 2);
+    const char* titles[5] = {"IDENT", "INIT", "F-PLN", "PERF", "NAV"};
+    int pg = std::max(0, std::min(4, (int)sys.fms.page));
+    c.drawText(18, 36, titles[pg], 24, C4(120, 255, 170), true, 0);
+    c.drawText(c.w - 18, 36, "MCDU", 15, C4(120, 200, 150), true, 2);
+    c.drawLine(12, 46, c.w - 12, 46, C4(70, 110, 80), 1);
+    auto rows = sys.mcduLines(tm);
+    int y = 78;
+    for (auto& r : rows) {
+        if (y > c.h - 92) break;
+        c.drawText(18, y, r.first, 18, C4(235, 240, 245), true, 0);
+        if (!r.second.empty()) c.drawText(c.w - 18, y, r.second, 18, C4(120, 255, 170), true, 2);
+        y += 30;
+    }
+    int sy = c.h - 60;
+    c.rectOutline(12, sy - 28, c.w - 12, sy + 10, C4(70, 110, 80), 2);
+    std::string scr = sys.fms.scratch.empty() ? std::string(" ") : sys.fms.scratch;
+    uint32_t scol = sys.fms.scratchError ? C4(255, 90, 80) : C4(255, 230, 150);
+    c.drawText(20, sy - 6, scr, 22, scol, true, 0);
+    c.drawText(20, sy + 32, "INIT  F-PLN  PERF  NAV   IDENT   EXEC DEL", 13, C4(140, 180, 150), false, 0);
 }
 
 void paintOverhead(Canvas& c, const A320Systems& sys, const SurfaceCmd& sf) {
@@ -1175,6 +1421,9 @@ void paintOverhead(Canvas& c, const A320Systems& sys, const SurfaceCmd& sf) {
 
 void Renderer::updateCockpitDisplays(const SceneView& v) {
     if (!v.aircraft) return;
+    // Cockpit displays are invisible from exterior cameras: skip the CPU
+    // canvas repaints + texture uploads entirely (major mobile saving).
+    if (!v.cockpitView) return;
     AircraftParts& P = acParts_;
     double now = lastRenderTime_;
     if (P.lastDisplayUpdate > 0 && now - P.lastDisplayUpdate < 0.09) return;
@@ -1187,10 +1436,46 @@ void Renderer::updateCockpitDisplays(const SceneView& v) {
     P.pfdTex.uploadTex();
     if (v.world && v.weather) paintND(P.ndTex, tm, sys, *v.world, fm.state.pos, *v.weather);
     P.ndTex.uploadTex();
-    paintECAMU(P.ecamUTex, sys);
-    P.ecamUTex.uploadTex();
-    paintECAML(P.ecamLTex, sys);
-    P.ecamLTex.uploadTex();
+    // ECAM pages change slowly: repaint only when a quantized signature of
+    // the underlying state changes (plus a periodic refresh for blinkers).
+    auto mixSig = [](uint64_t& h, uint64_t v) { h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2); };
+    uint64_t sig = 1469598103934665603ULL;
+    auto qi = [&](double v) { return (uint64_t)std::llround(v); };
+    mixSig(sig, qi(sys.engines[0].n1 * 2));
+    mixSig(sig, qi(sys.engines[1].n1 * 2));
+    mixSig(sig, qi(sys.engines[0].egt / 10));
+    mixSig(sig, qi(sys.engines[1].egt / 10));
+    mixSig(sig, qi(sys.apuN * 2));
+    mixSig(sig, qi(sys.fuelKg / 25));
+    mixSig(sig, qi(sys.hydGreen * 20));
+    mixSig(sig, qi(sys.hydYellow * 20));
+    mixSig(sig, qi(sys.hydBlue * 20));
+    mixSig(sig, qi(sys.gearPos * 20));
+    mixSig(sig, qi(sys.flapAngleDeg * 2));
+    mixSig(sig, qi(sys.speedbrakeActual * 20));
+    mixSig(sig, (uint64_t)((sys.bat1 ? 1 : 0) | (sys.bat2 ? 2 : 0) | (sys.extPower ? 4 : 0) |
+                            (sys.apuRunning ? 8 : 0) | (sys.parkingBrake ? 16 : 0) |
+                            (sys.gearLeverDown ? 32 : 0)));
+    mixSig(sig, (uint64_t)sys.ecam.size());
+    mixSig(sig, qi((sys.thrustN[0] + sys.thrustN[1]) / 5000));
+    mixSig(sig, qi(sys.ecamLowerPage));
+    if (sys.masterWarning) mixSig(sig, (uint64_t)((int)(now * 2) & 1));
+    static thread_local uint64_t lastSig = 0;
+    static thread_local double lastEcamPaint = -1.0;
+    bool ecamDirty = (sig != lastSig) || lastEcamPaint < 0 || (now - lastEcamPaint > 1.0);
+    if (ecamDirty) {
+        lastSig = sig;
+        lastEcamPaint = now;
+        paintECAMU(P.ecamUTex, sys);
+        P.ecamUTex.uploadTex();
+        paintECAML(P.ecamLTex, sys);
+        P.ecamLTex.uploadTex();
+    }
+    if (P.lastMcduUpdate < 0 || now - P.lastMcduUpdate > 0.25) {
+        P.lastMcduUpdate = now;
+        paintMcdu(P.mcduTex, tm, sys);
+        P.mcduTex.uploadTex();
+    }
     static thread_local double lastOh = -1.0;
     if (lastOh < 0 || now - lastOh > 0.5) {
         lastOh = now;

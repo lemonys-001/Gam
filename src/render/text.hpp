@@ -3,16 +3,27 @@
 #pragma once
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include <stb/stb_truetype.h>
 
 namespace arifs {
+
+// One rasterized glyph (alpha bitmap + metrics at a specific pixel size).
+// Cockpit displays repaint text many times per second; caching avoids
+// re-rasterizing glyphs on every draw (a major CPU cost on mobile).
+struct GlyphEntry {
+    int w = 0, h = 0, xoff = 0, yoff = 0;
+    float advPx = 0;                    // advance width in pixels at this size
+    std::vector<uint8_t> bits;          // alpha bitmap, w*h (empty for space)
+};
 
 struct FontSet {
     stbtt_fontinfo regular;
     stbtt_fontinfo bold;
     bool ready = false;
     bool init();
+    std::unordered_map<uint64_t, GlyphEntry> glyphCache;
 };
 FontSet& fonts();
 
@@ -21,6 +32,7 @@ struct Canvas {
     int w = 0, h = 0;
     std::vector<uint8_t> px;  // RGBA8, origin top-left
     unsigned int tex = 0;     // GL texture (managed by owner after upload)
+    std::vector<uint8_t> flipScratch;  // reused row-flip buffer for uploadTex()
 
     void init(int width, int height);
     void clear(uint32_t rgba);

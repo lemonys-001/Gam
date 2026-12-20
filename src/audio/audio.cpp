@@ -29,6 +29,7 @@ void Audio::shutdown() {
 }
 
 void Audio::click() { clickT_ = 0.05; }
+void Audio::starter() { starterT_ = 2.6; }
 void Audio::beepWarn() { beepT_ = 0.45; beepFreq_ = 880; }
 void Audio::beepInfo() { beepT_ = 0.16; beepFreq_ = 1320; }
 
@@ -51,10 +52,17 @@ void Audio::update(double dt, const Telemetry& tm, const A320Systems& sys, doubl
     // gear/flap transit whine
     double transit = 0;
     if (sys.surfaces.gearTransit > 0.02 && sys.surfaces.gearTransit < 0.98) transit = 0.05;
-    double flapMoving = (sys.surfaces.flapConfig >= 0) ? 0.0 : 0.0;
-    (void)flapMoving;
-    double t = 0;
-    (void)t;
+    // gear lock clunk at the end of a transit
+    if (prevGearPos_ >= 0) {
+        bool wasT = prevGearPos_ > 0.02 && prevGearPos_ < 0.98;
+        bool nowT = sys.gearPos > 0.02 && sys.gearPos < 0.98;
+        if (wasT && !nowT) thumpT_ = 0.18;
+    }
+    prevGearPos_ = sys.gearPos;
+    double flapMoving = (prevFlapDeg_ >= 0 && std::abs(sys.flapAngleDeg - prevFlapDeg_) > 0.01) ? 1.0 : 0.0;
+    prevFlapDeg_ = sys.flapAngleDeg;
+    warnRepT_ -= dt;
+    if (sys.masterWarning && warnRepT_ <= 0) { beepWarn(); warnRepT_ = 1.4; }
     for (int i = 0; i < count; i++) {
         double tt = (double)i / 44100.0;
         phase1_ += f1 / 44100.0;
@@ -86,6 +94,31 @@ void Audio::update(double dt, const Telemetry& tm, const A320Systems& sys, doubl
             double w = std::sin(2 * 3.14159265 * 720.0 * tt + phase1_ * 6.28) * transit;
             left += w; right += w;
         }
+        // APU whine
+        if (sys.apuN > 3) {
+            double ag = std::min(1.0, sys.apuN / 100.0) * 0.04;
+            double awn = std::sin(2 * 3.14159265 * (500.0 + sys.apuN * 4.0) * tt + phase1_) * ag;
+            left += awn; right += awn;
+        }
+        // starter motor (APU / engine start)
+        if (starterT_ > 0) {
+            double frac = 1.0 - starterT_ / 2.6;
+            starterPhase_ += (35.0 + frac * 55.0) / 44100.0;
+            double saw = 2.0 * (starterPhase_ - std::floor(starterPhase_)) - 1.0;
+            double env = std::min(1.0, starterT_ * 1.5);
+            double ss = (saw * 0.09 + nextRand() * 0.04) * env;
+            left += ss; right += ss;
+        }
+        // gear clunk thump
+        if (thumpT_ > 0) {
+            double th = std::sin(2 * 3.14159265 * 65.0 * tt) * 0.28 * (thumpT_ / 0.18);
+            left += th; right += th;
+        }
+        // flap servo whine
+        if (flapMoving > 0) {
+            double fw = std::sin(2 * 3.14159265 * 280.0 * tt) * 0.022;
+            left += fw; right += fw;
+        }
         // beeps
         if (beepT_ > 0) {
             double env = std::min(1.0, beepT_ * 6.0);
@@ -103,6 +136,8 @@ void Audio::update(double dt, const Telemetry& tm, const A320Systems& sys, doubl
         buf[i * 2 + 0] = (float)std::max(-1.0, std::min(1.0, left * volume_));
         buf[i * 2 + 1] = (float)std::max(-1.0, std::min(1.0, right * volume_));
     }
+    starterT_ = std::max(0.0, starterT_ - dt);
+    thumpT_ = std::max(0.0, thumpT_ - dt);
     beepT_ = std::max(0.0, beepT_ - dt);
     clickT_ = std::max(0.0, clickT_ - dt);
     SDL_PutAudioStreamData((SDL_AudioStream*)stream_, buf.data(), (int)(buf.size() * sizeof(float)));

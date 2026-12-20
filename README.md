@@ -23,10 +23,31 @@ Android (`.apk`, ARM64) and Linux, built by GitHub Actions
   day/night cycle with sun/moon/stars, and weather presets (Clear, Windy, Rain,
   Fog, Thunderstorm, Golden Hour, Clear Night) with gusts and turbulence.
 - **Detailed cockpit** — 3D exterior + modelled flight deck with live PFD, ND,
-  ECAM (ENG/FUEL pages), overhead panel, sidesticks and throttle levers that
-  reflect the simulation state. Cold & dark startup is fully supported.
-- **Graphics presets** — Performance/Low/Medium/High/Ultra with render scaling,
-  MSAA, shadow mapping, LOD-style terrain streaming, and GPU auto-detection.
+  ECAM (ENG/FUEL/ELEC/HYD/GEAR pages), overhead panel, sidesticks and throttle
+  levers that reflect the simulation state. Cold & dark startup is fully
+  supported.
+- **Interactive 3D cockpit controls** — every overhead toggle (BAT 1/2, EXT
+  PWR, APU, ENG 1/2, LAND lights), the gear/flap/speedbrake levers, throttle
+  quadrant, FCU speed/heading/altitude knobs, ECAM page button and the 3D MCDU
+  are clickable, tappable and draggable (mouse or touch) and wired to the real
+  systems. Full overlay MCDU (IDENT/INIT/F-PLN/PERF/NAV): enter fuel, ZFW,
+  flex temperature, flap config for V-speeds, and a waypoint route the ND draws
+  and the autopilot can steer. 3-tank fuel sequencing (centre first), reverser,
+  electrical bus logic and hydraulic dependencies are all simulated.
+- **10 cameras** — chase, captain, first officer, overhead panel, centre
+  pedestal, main panel, external front/rear and both wings, with smooth
+  transitions, drag-look, pinch zoom (cockpit views) and double-tap view reset.
+- **Graphics presets** — Performance/Low/Medium/High/Ultra plus dedicated
+  Android Performance/Balanced/High presets, with render scaling, MSAA, shadow
+  mapping, LOD-style terrain streaming, GPU auto-detection and an adaptive
+  quality governor that holds frame-time targets on phones.
+- **Mobile (Android)** — forced landscape with immersive fullscreen, virtual
+  sidestick/throttle/rudder plus gear/flap/brake/reverser/autopilot/MCDU/camera
+  buttons, adjustable layout (drag the buttons) and opacity, persistence across
+  launches.
+- **Audio driven by state** — engine start/stop tones, starter motor, APU
+  whine, wind, gear/flap transit sounds, switch clicks and master-warning
+  alerts all follow the simulation.
 - **Controls** — keyboard, mouse (free-look + throttle wheel), joystick,
   gamepad, pedals axis mapping, and Android touch controls (virtual stick,
   throttle/rudder sliders, buttons) plus optional gyro tilt assist.

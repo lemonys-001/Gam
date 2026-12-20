@@ -11,6 +11,8 @@ namespace {
 bool mapScancode(SDL_Scancode sc, UiAction& out) {
     switch (sc) {
         case SDL_SCANCODE_G: out = UiAction::Gear; return true;
+        case SDL_SCANCODE_R: out = UiAction::ReverserToggle; return true;
+        case SDL_SCANCODE_M: out = UiAction::McduToggle; return true;
         case SDL_SCANCODE_F: out = UiAction::FlapDown; return true;
         case SDL_SCANCODE_V: out = UiAction::CameraNext; return true;
         case SDL_SCANCODE_SPACE: out = UiAction::ParkingBrake; return true;

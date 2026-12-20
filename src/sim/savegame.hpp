@@ -3,7 +3,9 @@
 // via SDL_GetPrefPath; headless/test builds fall back to $ARIFS_DATA_DIR or ./.arifs).
 #pragma once
 #include "aircraft.hpp"
+#include <map>
 #include <string>
+#include <utility>
 
 namespace arifs {
 
@@ -18,6 +20,9 @@ struct Settings {
     bool touchControls = true;
     bool gyroControl = false;
     double touchOffsetX = 0, touchOffsetY = 0;  // customizable touch cluster offset
+    double touchOpacity = 0.85;                 // touch-control overlay opacity (0.3..1)
+    // Per-button touch layout offsets (name -> dx,dy pixels), drag-customizable.
+    std::map<std::string, std::pair<double, double>> touchBtnOffsets;
     std::string lastAirportIcao = "KARI";
     std::string lastWeatherId = "Clear";
     double timeOfDay = 10.0;

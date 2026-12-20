@@ -289,6 +289,235 @@ int main() {
               fmt("calmWind=%.2f stormWind=%.2f (m/s mean)", calmSum / n, stormSum / n));
     }
 
+
+    // ---------- Hydraulics / electrical telemetry ----------
+    {
+        Aircraft ac(world);
+        ac.weather = weatherPreset("Clear");
+        ac.spawnColdDark(ap);
+        ControlInput in; in.parkingBrake = true;
+        A320Systems& s0 = ac.systems();
+        check("elec/cold-dark-dead", s0.dcVolts < 1 && s0.acVolts < 1 && s0.hydBlue < 0.05,
+              fmt("dc=%.0f ac=%.0f blue=%.2f", s0.dcVolts, s0.acVolts, s0.hydBlue));
+        s0.setBattery(1, true);
+        run(ac, in, 6);
+        check("elec/battery-only", s0.dcVolts > 18 && s0.dcVolts < 29 && s0.acVolts < 1,
+              fmt("dc=%.1f ac=%.0f", s0.dcVolts, s0.acVolts));
+        check("hyd/blue-pump-on-battery", s0.hydBlue > 0.7,
+              fmt("blue=%.2f green=%.2f yellow=%.2f", s0.hydBlue, s0.hydGreen, s0.hydYellow));
+        s0.startAPU();
+        run(ac, in, 10);
+        check("elec/apu-gen-ac", s0.apuGenOn && s0.acVolts > 100 && s0.dcVolts > 26,
+              fmt("apuN=%.0f ac=%.0f dc=%.0f", s0.apuN, s0.acVolts, s0.dcVolts));
+    }
+
+    // ---------- Fuel tank sequencing ----------
+    {
+        Aircraft ac(world);
+        ac.weather = weatherPreset("Clear");
+        ac.spawnColdDark(ap);
+        A320Systems& s0 = ac.systems();
+        s0.fuelKg = 19046;
+        double L, C, R;
+        s0.fuelTanks(L, C, R);
+        check("fuel/center-first-full", std::abs(L + C + R - 19046) < 1 && C > 1000,
+              fmt("L=%.0f C=%.0f R=%.0f", L, C, R));
+        s0.fuelKg = 10000;
+        s0.fuelTanks(L, C, R);
+        check("fuel/center-burned-first", C < 1 && std::abs(L - R) < 1 && L > 4500,
+              fmt("L=%.0f C=%.0f R=%.0f", L, C, R));
+        s0.fuelKg = 0;
+        s0.fuelTanks(L, C, R);
+        check("fuel/empty", L < 1 && C < 1 && R < 1, fmt("L=%.0f C=%.0f R=%.0f", L, C, R));
+    }
+
+    // ---------- Thrust reverser ----------
+    {
+        Aircraft ac(world);
+        ac.weather = weatherPreset("Clear");
+        ac.spawnTakeoff(ap);
+        ControlInput in;
+        in.parkingBrake = false;
+        in.gearDownCmd = true;
+        in.flapLever = 1;
+        in.throttle = 0.0;
+        run(ac, in, 3);  // settle at idle on the runway
+        in.reverser = true;
+        run(ac, in, 4);
+        A320Systems& s0 = ac.systems();
+        check("reverser/deploys-ground", s0.engines[0].reverser > 0.9 && s0.thrustN[0] < -500,
+              fmt("rev=%.2f thr=%.0fN", s0.engines[0].reverser, s0.thrustN[0]));
+        in.reverser = false;
+        run(ac, in, 3);
+        check("reverser/stows", s0.engines[0].reverser < 0.15 && s0.thrustN[0] > 0,
+              fmt("rev=%.2f thr=%.0fN", s0.engines[0].reverser, s0.thrustN[0]));
+    }
+
+    // ---------- FMS / MCDU ----------
+    {
+        Aircraft ac(world);
+        ac.weather = weatherPreset("Clear");
+        ac.spawnAirborne(ap, 3000, 85, 90, 12000, 0);
+        A320Systems& s0 = ac.systems();
+        s0.fms.scratch = "TIDOR";
+        bool okW = s0.fmsExec(world);
+        check("fms/route-entry", okW && s0.fms.route.size() == 1 && s0.fms.activeWpt == 0,
+              fmt("route=%zu active=%d", s0.fms.route.size(), s0.fms.activeWpt));
+        s0.fms.scratch = "FUEL 14500";
+        bool okF = s0.fmsExec(world);
+        check("fms/fuel-entry", okF && std::abs(s0.fms.initFuelKg - 14500) < 1,
+              fmt("init=%.0f", s0.fms.initFuelKg));
+        s0.fms.scratch = "FLAP2";
+        s0.fmsExec(world);
+        check("fms/perf-speeds", s0.fms.vrKt > s0.fms.v1Kt && s0.fms.v2Kt > s0.fms.vrKt &&
+                                  s0.fms.v1Kt > 90 && s0.fms.v2Kt < 220,
+              fmt("v1=%.0f vr=%.0f v2=%.0f", s0.fms.v1Kt, s0.fms.vrKt, s0.fms.v2Kt));
+        // Managed guidance: AP + HDG should turn toward TIDOR (NE of spawn).
+        s0.fms.scratch = "EXEC";
+        s0.fmsExec(world);
+        ControlInput in;
+        in.gearDownCmd = false;
+        in.flapLever = 0;
+        in.throttle = 0.55;
+        s0.ap.master = true;
+        s0.ap.hdgMode = true;
+        s0.ap.altHold = false;
+        s0.ap.vsMode = false;
+        auto bearingTo = [&]() {
+            const auto* w = world.findWaypoint("TIDOR");
+            double dx = w->pos.x - ac.model().state.pos.x;
+            double dz = w->pos.z - ac.model().state.pos.z;
+            double b = std::atan2(dx, -dz) * 180.0 / 3.14159265;
+            return std::fmod(b + 360.0, 360.0);
+        };
+        auto angErr = [&](double a, double b) {
+            double d = std::fmod(std::abs(a - b), 360.0);
+            return d > 180 ? 360 - d : d;
+        };
+        double err0 = angErr(ac.model().tm.headingDeg, bearingTo());
+        run(ac, in, 25);
+        double err1 = angErr(ac.model().tm.headingDeg, bearingTo());
+        check("fms/managed-turn", s0.fms.managedHdg && err1 < err0 - 8,
+              fmt("err %.0f -> %.0f deg, hdg=%.0f sel=%.0f", err0, err1, ac.model().tm.headingDeg, s0.ap.hdgSelDeg));
+    }
+
+
+    // ================= full-flight QA: cold & dark -> takeoff -> climb ->
+    // cruise -> descent -> landing, driven only by real controls =================
+    {
+        Aircraft ac(world);
+        ac.weather = weatherPreset("Clear");
+        const AirportDef& ap0 = world.airports()[0];
+        ac.spawnColdDark(ap0, 9000);
+        ControlInput in;  // everything off
+        A320Systems& sy = ac.systems();
+        auto runQ = [&](double secs) {
+            for (double t = 0; t < secs; t += 1.0 / 120.0)
+                ac.step(1.0 / 120.0, in);
+        };
+        auto altQ = [&]() { return ac.model().state.pos.y; };
+        runQ(3);
+        check("qa/cold-dark-dead", sy.thrustN[0] == 0 && sy.thrustN[1] == 0 && !sy.elecPowered,
+              "thr=" + std::to_string(sy.thrustN[0]));
+        sy.setBattery(0, true); sy.setBattery(1, true);
+        runQ(1);
+        check("qa/batteries-on", std::abs(sy.dcVolts - 24.0) < 1.0, "dc=" + std::to_string(sy.dcVolts));
+        sy.fms.page = A320Systems::FmsState::Page::Init;
+        sy.fms.scratch = "FUEL12000"; sy.fmsExec(world);  // engines off: applies now
+        sy.startAPU();
+        runQ(8);
+        check("qa/apu-running", sy.apuRunning && sy.acVolts > 100.0, "ac=" + std::to_string(sy.acVolts));
+        sy.startEngine(0); sy.startEngine(1);
+        runQ(12);
+        check("qa/engines-running", sy.engines[0].running() && sy.engines[1].running(),
+              "n1=" + std::to_string(sy.engines[0].n1));
+        check("qa/hyd-pressurized", sy.hydGreen > 0.7 && sy.hydBlue > 0.7 && sy.hydYellow > 0.7,
+              "g=" + std::to_string(sy.hydGreen) + " b=" + std::to_string(sy.hydBlue));
+        check("qa/fms-fuel-entry", std::abs(sy.fuelKg - 12000.0) < 60.0, "fuel=" + std::to_string(sy.fuelKg));
+        check("qa/fms-route", [&] {
+            sy.fms.page = A320Systems::FmsState::Page::FPln;
+            sy.fms.scratch = "KBLU"; sy.fmsExec(world);
+            sy.fms.scratch = "TIDOR"; sy.fmsExec(world);
+            return sy.fms.route.size() >= 2;
+        }(), "route=" + std::to_string(sy.fms.route.size()));
+        in.parkingBrake = false;
+        in.flapLever = 2;
+        in.throttle = 1.0;  // TOGA roll
+        runQ(3);
+        double spdMax = 0;
+        bool airborneSeen = false, rotated = false;
+        for (int i = 0; i < 120 * 60 && !airborneSeen; i++) {
+            in.pitch = 0;
+            if (ac.model().tm.iasMs > 66) { in.pitch = 0.85; rotated = true; }
+            if (rotated && ac.model().tm.pitchDeg > 9) in.pitch = 0.45;
+            ac.step(1.0 / 120.0, in);
+            const auto& tm = ac.model().tm;
+            spdMax = std::max(spdMax, tm.groundSpeedMs);
+            if (!tm.onGround && tm.aglM > 4.5) airborneSeen = true;
+        }
+        check("qa/takeoff-roll", airborneSeen, "spdMax=" + std::to_string(spdMax));
+        // PD pitch hold ~10 deg (proven baseline technique), gear up en route;
+        // climb until 900 m absolute (config 1 then 0 as speed allows)
+        for (int i = 0; i < 120 * 90; i++) {
+            in.pitch = std::max(-0.6, std::min(1.0, (10.0 - ac.model().tm.pitchDeg) * 0.10
+                                                     - ac.model().tm.pitchRateDegS * 0.012));
+            in.throttle = 0.92;
+            if (ac.model().tm.aglM > 60) in.gearDownCmd = false;
+            if (ac.model().tm.iasMs > 95) in.flapLever = 0;
+            ac.step(1.0 / 120.0, in);
+            if (altQ() > 900) break;
+        }
+        const auto& tm1 = ac.model().tm;
+        check("qa/climb", altQ() > 600 && tm1.vspeedMs > 2,
+              "alt=" + std::to_string(altQ()) + " vs=" + std::to_string(tm1.vspeedMs));
+        check("qa/gear-up", sy.gearPos < 0.05, "gear=" + std::to_string(sy.gearPos));
+        in.throttle = 0.58; in.pitch = 0; in.flapLever = 0;
+        // level cruise: pitch PD to a gentle 1.5 deg hold
+        for (int i = 0; i < 120 * 25; i++) {
+            in.pitch = std::max(-1.0, std::min(1.0, (0.026 - ac.model().tm.pitchDeg * 0.017453) * 8.0));
+            ac.step(1.0 / 120.0, in);
+        }
+        const auto& tm2 = ac.model().tm;
+        check("qa/cruise", altQ() > 800 && tm2.groundSpeedMs > 100,
+              "alt=" + std::to_string(altQ()) + " gs=" + std::to_string(tm2.groundSpeedMs));
+        in.throttle = 0.15; in.pitch = -0.30; in.speedbrake = 0.6;
+        for (int i = 0; i < 120 * 45; i++) {
+            const auto& t = ac.model().tm;
+            double tgtRad = -std::asin(std::max(-0.9, std::min(0.9, 2.5 / std::max(30.0, t.groundSpeedMs))));
+            in.pitch = std::max(-1.0, std::min(1.0, (tgtRad - t.pitchDeg * 0.017453) * 8.0));
+            ac.step(1.0 / 120.0, in);
+        }
+        double altDescent = altQ();
+        in.gearDownCmd = true; in.flapLever = 3;
+        runQ(5);
+        in.pitch = -0.12; in.speedbrake = 0.25;
+        for (int i = 0; i < 120 * 30; i++) {
+            const auto& t = ac.model().tm;
+            double tgtRad = -std::asin(std::max(-0.9, std::min(0.9, 5.0 / std::max(30.0, t.groundSpeedMs))));
+            in.pitch = std::max(-1.0, std::min(1.0, (tgtRad - t.pitchDeg * 0.017453) * 8.0));
+            ac.step(1.0 / 120.0, in);
+        }
+        in.flapLever = 4; in.throttle = 0.22;
+        for (int i = 0; i < 120 * 240; i++) {
+            const auto& t0 = ac.model().tm;
+            double tgtF = 0.06;
+            if (t0.aglM > 25) tgtF = -std::asin(std::max(-0.9, std::min(0.9, 2.5 / std::max(30.0, t0.groundSpeedMs))));
+            in.pitch = std::max(-1.0, std::min(1.0, (tgtF - t0.pitchDeg * 0.017453) * 8.0));
+            ac.step(1.0 / 120.0, in);
+            const auto& t = ac.model().tm;
+            if (t.onGround) break;
+        }
+        const auto& tm4 = ac.model().tm;
+        check("qa/descent-landing", tm4.onGround && altQ() < altDescent + 50,
+              "altPD=" + std::to_string(altDescent) + " finalAlt=" + std::to_string(altQ()));
+        in.brake = 1.0; in.throttle = 0; in.pitch = -0.3; in.reverser = true;
+        runQ(45);
+        check("qa/stopped-or-slow", ac.model().tm.groundSpeedMs < 15,
+              "gs=" + std::to_string(ac.model().tm.groundSpeedMs));
+        check("qa/fuel-burned", sy.fuelKg < 12000 && sy.fuelKg > 0, "fuel=" + std::to_string(sy.fuelKg));
+        check("qa/flaps-extended", std::abs(sy.flapAngleDeg) > 10, "flapDeg=" + std::to_string(sy.flapAngleDeg));
+    }
+
     std::printf("%s (%d failures)\n", g_fail == 0 ? "ALL TESTS PASSED" : "TESTS FAILED", g_fail);
     return g_fail == 0 ? 0 : 1;
 }

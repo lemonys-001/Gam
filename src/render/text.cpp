@@ -107,6 +107,29 @@ void Canvas::drawArc(int cx, int cy, int r, double a0Deg, double a1Deg, uint32_t
     }
 }
 
+// Cached glyph lookup: rasterizes each (face,size,codepoint) once.
+static const GlyphEntry& getGlyph(FontSet& fs, bool bold, float size, unsigned char ch) {
+    uint64_t key = (uint64_t(bold ? 1 : 0) << 56) |
+                   ((uint64_t)(uint32_t)(size * 4.0f + 0.5f) << 8) | (uint64_t)ch;
+    auto it = fs.glyphCache.find(key);
+    if (it != fs.glyphCache.end()) return it->second;
+    stbtt_fontinfo& f = bold ? fs.bold : fs.regular;
+    float scale = stbtt_ScaleForPixelHeight(&f, size);
+    GlyphEntry e;
+    int adv = 0, lsb = 0;
+    stbtt_GetCodepointHMetrics(&f, ch, &adv, &lsb);
+    e.advPx = adv * scale;
+    int gw = 0, gh = 0, gx = 0, gy = 0;
+    unsigned char* bmp = stbtt_GetCodepointBitmap(&f, scale, scale, ch, &gw, &gh, &gx, &gy);
+    if (bmp && gw > 0 && gh > 0) {
+        e.w = gw; e.h = gh; e.xoff = gx; e.yoff = gy;
+        e.bits.assign(bmp, bmp + (size_t)gw * gh);
+    }
+    if (bmp) stbtt_FreeBitmap(bmp, nullptr);
+    auto res = fs.glyphCache.emplace(key, std::move(e));
+    return res.first->second;
+}
+
 float Canvas::textWidth(const std::string& s, float size, bool bold) {
     FontSet& fs = fonts();
     stbtt_fontinfo& f = bold ? fs.bold : fs.regular;
@@ -114,10 +137,8 @@ float Canvas::textWidth(const std::string& s, float size, bool bold) {
     float w = 0;
     int prev = 0;
     for (unsigned char ch : s) {
-        int adv = 0, lsb = 0;
-        stbtt_GetCodepointHMetrics(&f, ch, &adv, &lsb);
         if (prev) w += stbtt_GetCodepointKernAdvance(&f, prev, ch) * scale;
-        w += adv * scale;
+        w += getGlyph(fs, bold, size, ch).advPx;
         prev = ch;
     }
     return w;
@@ -133,21 +154,19 @@ void Canvas::drawText(int x, int y, const std::string& s, float size, uint32_t c
     int prev = 0;
     for (unsigned char ch : s) {
         if (prev) cursor += stbtt_GetCodepointKernAdvance(&f, prev, ch) * scale;
-        int adv = 0, lsb = 0;
-        stbtt_GetCodepointHMetrics(&f, ch, &adv, &lsb);
-        int gw = 0, gh = 0, gx = 0, gy = 0;
-        unsigned char* bmp = stbtt_GetCodepointBitmap(&f, scale, scale, ch, &gw, &gh, &gx, &gy);
-        if (bmp) {
-            // gx/gy: offset of bitmap top-left from pen position; gy is negative (above baseline).
-            int baseX = (int)std::floor(cursor) + gx;
-            int baseY = y + gy;
-            for (int yy = 0; yy < gh; yy++)
-                for (int xx = 0; xx < gw; xx++) {
-                    uint8_t alpha = bmp[yy * gw + xx];
+        const GlyphEntry& ge = getGlyph(fs, bold, size, ch);
+        if (ge.w > 0 && ge.h > 0) {
+            int baseX = (int)std::floor(cursor) + ge.xoff;
+            int baseY = y + ge.yoff;
+            for (int yy = 0; yy < ge.h; yy++) {
+                const uint8_t* row = &ge.bits[(size_t)yy * ge.w];
+                for (int xx = 0; xx < ge.w; xx++) {
+                    uint8_t alpha = row[xx];
                     if (alpha) blendPixel(baseX + xx, baseY + yy, r, g, b, (uint8_t)(alpha * a / 255));
                 }
+            }
         }
-        cursor += adv * scale;
+        cursor += ge.advPx;
         prev = ch;
     }
 }
@@ -155,7 +174,8 @@ void Canvas::drawText(int x, int y, const std::string& s, float size, uint32_t c
 void Canvas::uploadTex() {
     // Upload flipped vertically so canvas (0,0) top-left maps to UV (0,1):
     // painters draw with canvas y down = texture v up convention used by quads.
-    std::vector<uint8_t> flipped(px.size());
+    if (flipScratch.size() != px.size()) flipScratch.assign(px.size(), 0);
+    std::vector<uint8_t>& flipped = flipScratch;
     size_t row = (size_t)w * 4;
     for (int yy = 0; yy < h; yy++)
         std::memcpy(&flipped[(size_t)yy * row], &px[(size_t)(h - 1 - yy) * row], row);

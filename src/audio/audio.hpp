@@ -19,6 +19,7 @@ public:
     // Mix `dt` seconds of audio driven by current sim state.
     void update(double dt, const Telemetry& tm, const A320Systems& sys, double throttle);
     void click();
+    void starter();  // APU / engine starter motor sound
     void beepWarn();
     void beepInfo();
 
@@ -30,6 +31,8 @@ private:
     double phase1_ = 0, phase2_ = 0;
     float lp1_ = 0, lp2_ = 0, windLp_ = 0, noiseLp_ = 0;
     uint32_t rng_ = 22222;
+    double starterT_ = 0, starterPhase_ = 0, thumpT_ = 0;
+    double prevGearPos_ = -1, prevFlapDeg_ = -1, warnRepT_ = 0;
     double beepT_ = 0;      // remaining beep time (s)
     double beepFreq_ = 880;
     double clickT_ = 0;

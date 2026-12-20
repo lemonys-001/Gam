@@ -99,7 +99,8 @@ void Aircraft::step(double dt, const ControlInput& in) {
     simTime += dt;
     windNow = wind_.update(dt, weather);
     double rho = densityAtAlt(model_.state.pos.y);
-    sys_.fuelKg = model_.fuelKg;  // single source of truth: model fuel (synced below)
+    // Systems own the fuel quantity between steps (burn + FMS entry); the
+    // flight model follows so mass always reflects the systems/tank state.
     sys_.update(dt, in, model_.tm, model_.state, weather, world_);
     model_.setFuel(sys_.fuelKg);
     model_.step(dt, sys_.surfaces, sys_.thrustN, windNow, rho, world_, simTime);

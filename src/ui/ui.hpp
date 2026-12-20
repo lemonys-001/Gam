@@ -13,7 +13,7 @@
 
 namespace arifs {
 
-enum class UiScreen { Menu, Setup, Settings, Controls, Flight, Pause };
+enum class UiScreen { Menu, Setup, Settings, Controls, Flight, Pause, Mcdu };
 
 struct UiFrameData {
     const Telemetry* tm = nullptr;
@@ -37,6 +37,11 @@ struct UiActionsOut {
     std::string weatherId = "Clear";
     double timeOfDay = 10.0;
     bool resume = false;
+    bool openMcdu = false;
+    bool closeMcdu = false;
+    std::string mcduInput;   // keypad characters queued this frame
+    int mcduPage = -1;       // -1 none, else FmsState::Page
+    bool mcduExec = false, mcduDel = false, mcduClr = false;
     bool saveFlight = false;
     bool loadFlight = false;
     bool restartFlight = false;
@@ -88,6 +93,10 @@ private:
     int joyFinger_ = -1;
     float joyBaseX_ = 0, joyBaseY_ = 0;
     int thrFinger_ = -1;
+    bool layoutEdit_ = false;
+    int editFinger_ = -1;
+    std::string editLabel_;
+    float editGrabDX_ = 0, editGrabDY_ = 0;
     int rudFinger_ = -1;
     std::string activeSlider_;
 
@@ -116,6 +125,7 @@ private:
     void drawFlightHud(const UiFrameData& d, UiActionsOut& out);
     void drawPause(const UiFrameData& d, UiActionsOut& out);
     void drawTouchControls(const UiFrameData& d, UiActionsOut& out);
+    void drawMcdu(const UiFrameData& d, UiActionsOut& out);
 };
 
 }  // namespace arifs

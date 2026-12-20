@@ -17,6 +17,9 @@ public:
     double rawHeight(double x, double z) const;
 
     const std::vector<AirportDef>& airports() const { return airports_; }
+    struct WaypointDef { const char* id; Vec3 pos; };
+    const std::vector<WaypointDef>& waypoints() const;
+    const WaypointDef* findWaypoint(const std::string& id) const;
     const AirportDef* airportByIcao(const std::string& icao) const;
     const AirportDef& defaultAirport() const { return airports_[0]; }
 

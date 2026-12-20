@@ -1,5 +1,6 @@
 // ariFS environment: procedural terrain, sky-dome cloud texture, airport
 // textures (runway/apron/terminal/tower/hangar) and static airport geometry.
+#include <limits>
 #include "renderer.hpp"
 #include <algorithm>
 #include <cmath>
@@ -376,21 +377,63 @@ void Renderer::buildCloudTexture() {
 }
 
 // ---------------------------------------------------------------- terrain
+// Bake a coarse world-space grid of terrain heights + the two fBm noise
+// fields used for terrain coloring. Terrain rebuilds then sample this grid
+// bilinearly (microseconds) instead of evaluating analytic fBm per vertex
+// (~40k vertices x 5 evaluations = major mobile frame hitch).
+void Renderer::bakeHeightfield() {
+    if (heightBaked_ || !world_) return;
+    bakeCell_ = 250.0; bakeMin_ = -40000.0; bakeMax_ = 40000.0;
+    bakeN_ = (int)std::lround((bakeMax_ - bakeMin_) / bakeCell_) + 1;
+    bakeH_.assign((size_t)bakeN_ * bakeN_, 0.0f);
+    bakeN1_.assign((size_t)bakeN_ * bakeN_, 0.0f);
+    bakeN2_.assign((size_t)bakeN_ * bakeN_, 0.0f);
+    for (int iz = 0; iz < bakeN_; iz++) {
+        double z = bakeMin_ + iz * bakeCell_;
+        for (int ix = 0; ix < bakeN_; ix++) {
+            double x = bakeMin_ + ix * bakeCell_;
+            size_t i = (size_t)iz * bakeN_ + ix;
+            bakeH_[i] = (float)world_->terrainHeight(x, z);
+            bakeN1_[i] = (float)fbm2(x * 0.0016, z * 0.0016);
+            bakeN2_[i] = (float)fbm2(x * 0.012 + 40, z * 0.012);
+        }
+    }
+    heightBaked_ = true;
+}
+
+double Renderer::sampleBaked(const std::vector<float>& g, double x, double z) const {
+    if (!heightBaked_ || x < bakeMin_ || z < bakeMin_ || x > bakeMax_ || z > bakeMax_)
+        return std::numeric_limits<double>::quiet_NaN();
+    double gx = (x - bakeMin_) / bakeCell_, gz = (z - bakeMin_) / bakeCell_;
+    int ix = std::min(bakeN_ - 2, std::max(0, (int)std::floor(gx)));
+    int iz = std::min(bakeN_ - 2, std::max(0, (int)std::floor(gz)));
+    double fx = std::min(1.0, std::max(0.0, gx - ix));
+    double fz = std::min(1.0, std::max(0.0, gz - iz));
+    auto at = [&](int jx, int jz) { return (double)g[(size_t)jz * bakeN_ + jx]; };
+    double a = at(ix, iz), b = at(ix + 1, iz), c = at(ix, iz + 1), d = at(ix + 1, iz + 1);
+    return (a * (1 - fx) + b * fx) * (1 - fz) + (c * (1 - fx) + d * fx) * fz;
+}
+
 void Renderer::rebuildTerrain(const Vec3& center) {
     const GraphicsPreset& p = kGraphicsPresets[presetIdx_];
     double R = p.terrainRadius;
     double step = std::max(120.0, (2 * R) / 200.0);
     int N = (int)std::ceil(2 * R / step) + 1;
+    bakeHeightfield();
     Vec3 c{std::round(center.x / 200.0) * 200.0, 0, std::round(center.z / 200.0) * 200.0};
-    if (terrainMesh_.valid() && std::hypot(c.x - terrainCenter_.x, c.z - terrainCenter_.z) < 200) {
-        // still inside same tile: keep
-        if (std::hypot(center.x - terrainCenter_.x, center.z - terrainCenter_.z) < step * 2.2) return;
-    }
+    // Hysteresis: only rebuild once the camera has moved well away from the
+    // current tile center (previously every ~264 m, causing regular stalls).
+    double trig = std::max(step * 6.0, R * 0.35);
+    if (terrainMesh_.valid() &&
+        std::hypot(center.x - terrainCenter_.x, center.z - terrainCenter_.z) < trig)
+        return;
     Geom g;
     g.verts.reserve((size_t)N * N * 12);
     auto colAt = [&](double x, double z, double h, double slope) {
-        double n1 = fbm2(x * 0.0016, z * 0.0016);
-        double n2 = fbm2(x * 0.012 + 40, z * 0.012);
+        double n1 = sampleBaked(bakeN1_, x, z);
+        if (std::isnan(n1)) n1 = fbm2(x * 0.0016, z * 0.0016);
+        double n2 = sampleBaked(bakeN2_, x, z);
+        if (std::isnan(n2)) n2 = fbm2(x * 0.012 + 40, z * 0.012);
         Vec3 sand{0.72, 0.66, 0.50}, dry{0.53, 0.54, 0.32}, grass{0.37, 0.48, 0.26};
         Vec3 forest{0.23, 0.34, 0.19}, scrub{0.46, 0.49, 0.30}, rock{0.48, 0.46, 0.43}, snow{0.90, 0.92, 0.96};
         Vec3 col;
@@ -425,9 +468,12 @@ void Renderer::rebuildTerrain(const Vec3& center) {
         for (int ix = 0; ix < N; ix++) {
             double x = c.x - R + ix * step;
             double z = c.z - R + iz * step;
-            double h = world_->terrainHeight(x, z);
-            double hx = world_->terrainHeight(x + step, z) - h;
-            double hz = world_->terrainHeight(x, z + step) - h;
+            double h = sampleBaked(bakeH_, x, z);
+            if (std::isnan(h)) h = world_->terrainHeight(x, z);
+            double hxA = sampleBaked(bakeH_, x + step, z);
+            double hx = (std::isnan(hxA) ? world_->terrainHeight(x + step, z) : hxA) - h;
+            double hzA = sampleBaked(bakeH_, x, z + step);
+            double hz = (std::isnan(hzA) ? world_->terrainHeight(x, z + step) : hzA) - h;
             double slope = std::hypot(hx, hz) / step;
             Vec3 col = colAt(x, z, h, slope);
             g.vert((float)x, (float)h, (float)z, 0, 1, 0, (float)(x / 900.0), (float)(z / 900.0),

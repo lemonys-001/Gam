@@ -69,6 +69,15 @@ bool saveSettingsFile(const std::string& path, const Settings& s) {
     kv["deadzone"] = num(s.deadzone);
     kv["touchControls"] = s.touchControls ? "1" : "0";
     kv["gyroControl"] = s.gyroControl ? "1" : "0";
+    kv["touchOpacity"] = num(s.touchOpacity);
+    {
+        std::string enc;
+        for (auto& [name, off] : s.touchBtnOffsets) {
+            if (!enc.empty()) enc += ",";
+            enc += name + ":" + num(off.first) + ":" + num(off.second);
+        }
+        kv["touchBtns"] = enc;
+    }
     kv["touchOffsetX"] = num(s.touchOffsetX);
     kv["touchOffsetY"] = num(s.touchOffsetY);
     kv["lastAirportIcao"] = s.lastAirportIcao;
@@ -90,6 +99,26 @@ bool loadSettingsFile(const std::string& path, Settings& s) {
     s.deadzone = getD(kv, "deadzone", s.deadzone);
     s.touchControls = getB(kv, "touchControls", s.touchControls);
     s.gyroControl = getB(kv, "gyroControl", s.gyroControl);
+    s.touchOpacity = getD(kv, "touchOpacity", s.touchOpacity);
+    {
+        s.touchBtnOffsets.clear();
+        std::string enc = getS(kv, "touchBtns", "");
+        size_t i = 0;
+        while (i < enc.size()) {
+            size_t j = enc.find(',', i);
+            std::string tok = enc.substr(i, (j == std::string::npos ? enc.size() : j) - i);
+            size_t c1 = tok.find(':');
+            size_t c2 = (c1 == std::string::npos) ? std::string::npos : tok.find(':', c1 + 1);
+            if (c1 != std::string::npos && c2 != std::string::npos) {
+                try {
+                    s.touchBtnOffsets[tok.substr(0, c1)] = {std::stod(tok.substr(c1 + 1, c2 - c1 - 1)),
+                                                            std::stod(tok.substr(c2 + 1))};
+                } catch (...) {}
+            }
+            if (j == std::string::npos) break;
+            i = j + 1;
+        }
+    }
     s.touchOffsetX = getD(kv, "touchOffsetX", s.touchOffsetX);
     s.touchOffsetY = getD(kv, "touchOffsetY", s.touchOffsetY);
     s.lastAirportIcao = getS(kv, "lastAirportIcao", s.lastAirportIcao);
