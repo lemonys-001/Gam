@@ -162,6 +162,7 @@ jobs:
         run: |
           set +e
           export ANDROID_HOME="$HOME/android-sdk"
+          export ANDROID_SDK_ROOT="$HOME/android-sdk"
           mkdir -p "$ANDROID_HOME/cmdline-tools"
           curl -fsSL -o /tmp/cmdtools.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip || { echo "::error::SDK: cmdline-tools download failed"; exit 1; }
           unzip -q /tmp/cmdtools.zip -d /tmp/cmdtools || { echo "::error::SDK: cmdline-tools unzip failed"; exit 1; }
@@ -176,6 +177,9 @@ jobs:
             exit 1
           fi
           echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT" >> "$GITHUB_ENV"
+          # Belt and braces: pin the SDK location for Gradle too.
+          printf 'sdk.dir=%s\n' "$ANDROID_HOME" > packaging/android/local.properties
           echo "$ANDROID_HOME/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
           echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
         shell: bash
